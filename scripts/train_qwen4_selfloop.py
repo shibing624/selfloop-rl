@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""SelfLoop-RL trainer for Looped Qwen4-35B-A3B (qwen4_moe).
+
+Freezes 100% of the 35B MoE backbone and trains only the 12.8M Pure-Recurrence Adapter
+(`FourStreamWorkspaceEntry` + `GroupedCrossPassMixer`s) using:
+  - Length-constrained Short-GRPO / GSPO rewards with non-saturated linear ramp
+  - Optional online Depth-Cross Self-Distillation (DCSD) from T=5 teacher to T=3 student
+  - Multi-replica data-parallel 2-GPU pipelines (e.g., 4x2 GPUs on 8x H20) synced over gloo
+  - Chunked lm_head log-probabilities to keep 248k-vocab memory under 1.5 GiB
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import multiprocessing as mp
+import os
+import random
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from selfloop_rl.rewards import (
+    check_math_main,
+    clean_decoded_text,
+    compute_dcsd_kl,
+    compute_selfloop_rewards,
+    compute_think_stats,
+)
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _chunked_resp_logprob_and_kl(
+    lm_head: torch.nn.Linear,
+    h_student: torch.Tensor,  # [1, L, D]
+    full_ids: torch.Tensor,  # [1, L] on head device
+    resp_start: int,
+    h_teacher: Optional[torch.Tensor] = None,
+    chunk_size: int = 512,
+    kl_clamp_max: float = 10.0,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    h_s = h_student[:, resp_start - 1 : -1, :]
+    tgt = full_ids[:, resp_start:]
+    L = tgt.shape[1]
+    h_t = h_teacher[:, resp_start - 1 : -1, :] if h_teacher is not None else None
+
+    lp_parts: List[torch.Tensor] = []
+    kl_parts: List[torch.Tensor] = []
+    for s0 in range(0, L, chunk_size):
+        s1 = min(s0 + chunk_size, L)
+        lg_s = lm_head(h_s[:, s0:s1, :]).float()
+        logp_s = F.log_softmax(lg_s, dim=-1)
+        lp_parts.append(logp_s.gather(-1, tgt[:, s0:s1].unsqueeze(-1)).squeeze(-1))
+        if h_t is not None:
+            with torch.no_grad():
+                lg_t = lm_head(h_t[:, s0:s1, :]).float()
+                logp_t = F.log_softmax(lg_t, dim=-1)
+            kl_parts.append(compute_dcsd_kl(logp_t, logp_s, kl_clamp_max=kl_clamp_max))
+
+    logp = torch.cat(lp_parts, dim=1)
+    kl = torch.cat(kl_parts, dim=1) if kl_parts else None
+    return logp, kl
+
+
+def _train_worker(
+    rank: int,
+    world_size: int,
+    gpu_pair: Tuple[int, int],
+    master_port: int,
+    prompts: List[Dict[str, Any]],
+    args_dict: Dict[str, Any],
+) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_pair[0]},{gpu_pair[1]}"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+    if world_size > 1:
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"tcp://127.0.0.1:{master_port}",
+            rank=rank,
+            world_size=world_size,
+        )
+
+    from transformers import AutoTokenizer
+    from selfloop_rl.qwen4_adapter import (
+        BatchedLoopedQwen4MoeGenerator,
+        LoopedQwen4Moe,
+        LoopNextConfig,
+        load_qwen4_moe_pipeline_2gpu,
+    )
+
+    seed = int(args_dict["seed"]) + rank * 997
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+    tok = AutoTokenizer.from_pretrained(args_dict["model_path"], trust_remote_code=True)
+    end_think_id = tok.convert_tokens_to_ids("</think>")
+    if not isinstance(end_think_id, int) or end_think_id < 0:
+        end_think_id = 248069
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else 248044
+    eos_ids = [tok.eos_token_id or 248046, 248044]
+
+    pipe = load_qwen4_moe_pipeline_2gpu(
+        args_dict["model_path"],
+        split_layer=args_dict["split_layer"],
+        dev0="cuda:0",
+        dev1="cuda:1",
+        ple_device="cpu",
+        compute_dtype=torch.bfloat16,
+        experts_impl=args_dict["experts_impl"],
+    )
+
+    if args_dict["init_ckpt"]:
+        actor = LoopedQwen4Moe.from_checkpoint(pipe, args_dict["init_ckpt"], verify_sha256=True)
+    else:
+        cfg = pipe.text_model.config
+        actor = LoopedQwen4Moe(
+            pipe,
+            LoopNextConfig(
+                core_start=12,
+                core_end=28,
+                num_passes=args_dict["ut_steps_student"],
+                hc_count=int(cfg.hc_count),
+                hidden_size=int(cfg.hidden_size),
+                mixer_layers=(15, 19, 23, 27),
+            ),
+        )
+    actor.loop_cfg.grad_checkpoint = True
+    gen = BatchedLoopedQwen4MoeGenerator(actor, pad_token_id=pad_id, eos_token_ids=eos_ids)
+
+    groups, gate_params, mixer_params = actor.parameter_groups(
+        base_lr=args_dict["lr"], gate_lr_mult=args_dict["gate_lr_mult"], weight_decay=0.0
+    )
+    all_trainable = [p for p in actor.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8)
+
+    out_dir = Path(args_dict["output_dir"])
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        n_tr = sum(p.numel() for p in all_trainable)
+        print(f"[SelfLoop-Qwen4] world_size={world_size}, trainable_params={n_tr:,}", flush=True)
+
+    ut_s = int(args_dict["ut_steps_student"])
+    ut_t = int(args_dict["ut_steps_teacher"])
+    distill_w = float(args_dict["distill_weight"])
+    beta_kl = float(args_dict["beta_kl"])
+    eps_low = float(args_dict["eps_low"])
+    eps_high = float(args_dict["eps_high"])
+    group_sz = int(args_dict["group_size"])
+    p_per_rep = int(args_dict["prompts_per_replica"])
+    max_seq_len = int(args_dict["max_seq_len"])
+    head_dev = actor.lm_head.weight.device
+
+    rng = random.Random(int(args_dict["seed"]) + rank * 131)
+    log_path = out_dir / "train_metrics.jsonl"
+
+    for step in range(1, int(args_dict["total_steps"]) + 1):
+        t0 = time.perf_counter()
+        batch_items = [prompts[rng.randrange(len(prompts))] for _ in range(p_per_rep)]
+
+        prompt_ids_list: List[List[int]] = []
+        for it in batch_items:
+            msg = (
+                "Solve the following math problem step by step, and put your final answer within \\boxed{}.\n\n"
+                + it["problem"]
+            )
+            msgs = [{"role": "user", "content": msg}]
+            kw: Dict[str, Any] = {"enable_thinking": True}
+            if args_dict["reasoning_effort"]:
+                kw["reasoning_effort"] = args_dict["reasoning_effort"]
+            p_txt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **kw)
+            prompt_ids_list.append(tok.encode(p_txt, add_special_tokens=False))
+
+        # 1. Rollout with student T
+        actor.eval()
+        expanded_pids = [p for p in prompt_ids_list for _ in range(group_sz)]
+        samples = gen.generate_batch(
+            expanded_pids,
+            num_passes=ut_s,
+            max_new_tokens=args_dict["max_new_tokens"],
+            temperature=args_dict["temperature"],
+            top_p=args_dict["top_p"],
+            top_k=args_dict["top_k"],
+            seed=seed + step * 37,
+        )
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        # 2. Grade & compute SelfLoop-RL group advantages
+        rollout_rows: List[Dict[str, Any]] = []
+        local_corr = 0
+        local_total = 0
+        local_think = 0
+        local_end = 0
+        for p_idx, (it, p_ids) in enumerate(zip(batch_items, prompt_ids_list)):
+            sub = samples[p_idx * group_sz : (p_idx + 1) * group_sz]
+            group = []
+            for smp in sub:
+                txt = clean_decoded_text(tok.decode(smp.token_ids, skip_special_tokens=False))
+                stats = compute_think_stats(smp.token_ids, txt, end_think_id)
+                ok, _ = check_math_main(txt, str(it["answer"]))
+                local_total += 1
+                local_corr += int(ok)
+                local_think += stats["think_tokens"]
+                local_end += int(stats["has_end_think"])
+                group.append(
+                    {
+                        "correct": float(ok),
+                        "think_tokens": stats["think_tokens"],
+                        "has_end_think": stats["has_end_think"],
+                        "token_ids": smp.token_ids,
+                        "prompt_ids": p_ids,
+                    }
+                )
+            scored = compute_selfloop_rewards(
+                group,
+                is_short=args_dict["is_short"],
+                target_think_tokens=args_dict["target_think_tokens"],
+                len_ramp_tokens=args_dict["len_ramp_tokens"],
+                len_alpha=args_dict["len_alpha"],
+                len_beta=args_dict["len_beta"],
+                min_correct_reward=args_dict["min_correct_reward"],
+                max_correct_reward=args_dict["max_correct_reward"],
+                unclosed_correct_reward=args_dict["unclosed_correct_reward"],
+                adv_norm=args_dict["adv_norm"],
+            )
+            for r in scored:
+                full = (r["prompt_ids"] + list(r["token_ids"]))[:max_seq_len]
+                if len(full) <= len(r["prompt_ids"]) + 1:
+                    continue
+                if abs(r["advantage"]) < 1e-4 and not (distill_w > 0.0 and r["correct"] > 0.5):
+                    continue
+                rollout_rows.append(
+                    {
+                        "full_ids": full,
+                        "resp_start": len(r["prompt_ids"]),
+                        "adv": float(r["advantage"]),
+                        "correct": float(r["correct"]),
+                    }
+                )
+
+        # 3. Precompute detached anchors + old_logp + optional T=ut_t teacher hidden states
+        actor.eval()
+        prepared: List[Dict[str, Any]] = []
+        with torch.no_grad():
+            for row in rollout_rows:
+                ids_t = torch.tensor(row["full_ids"], dtype=torch.long).unsqueeze(0)
+                attn = torch.ones_like(ids_t)
+                anchor_h, cmm, cm, pe0, pe1 = actor.produce_boundary_anchor(ids_t, attention_mask=attn)
+                out_old = actor.forward_from_anchor(anchor_h, cmm, cm, pe0, pe1, num_passes=ut_s)
+                old_logp, _ = _chunked_resp_logprob_and_kl(
+                    actor.lm_head, out_old.last_hidden_state, ids_t.to(head_dev), row["resp_start"]
+                )
+                h_teacher = None
+                if distill_w > 0.0 and ut_t > ut_s and row["correct"] > 0.5:
+                    out_t = actor.forward_from_anchor(anchor_h, cmm, cm, pe0, pe1, num_passes=ut_t)
+                    h_teacher = out_t.last_hidden_state.detach()
+                prepared.append(
+                    {
+                        "ids_head": ids_t.to(head_dev),
+                        "resp_start": row["resp_start"],
+                        "adv": row["adv"],
+                        "anchor_h": anchor_h,
+                        "cmm": cmm,
+                        "cm": cm,
+                        "pe0": pe0,
+                        "pe1": pe1,
+                        "old_logp": old_logp.detach(),
+                        "h_teacher": h_teacher,
+                    }
+                )
+
+        # 4. Backward pass over trainable 12.8M recurrence adapter
+        actor.train()
+        opt.zero_grad(set_to_none=True)
+        local_toks = sum(x["old_logp"].shape[1] for x in prepared)
+        if world_size > 1:
+            t_tok = torch.tensor([float(local_toks)], dtype=torch.float64)
+            dist.all_reduce(t_tok, op=dist.ReduceOp.SUM)
+            global_tok_mean = max(1.0, t_tok.item() / world_size)
+        else:
+            global_tok_mean = max(1.0, float(local_toks))
+
+        pg_sum = 0.0
+        kl_sum = 0.0
+        dist_sum = 0.0
+        for item in prepared:
+            out_new = actor.forward_from_anchor(
+                item["anchor_h"], item["cmm"], item["cm"], item["pe0"], item["pe1"], num_passes=ut_s
+            )
+            new_logp, dcsd_kl = _chunked_resp_logprob_and_kl(
+                actor.lm_head,
+                out_new.last_hidden_state,
+                item["ids_head"],
+                item["resp_start"],
+                h_teacher=item["h_teacher"],
+            )
+            ratio = torch.exp((new_logp - item["old_logp"]).clamp(-5.0, 5.0))
+            adv = item["adv"]
+            surr1 = ratio * adv
+            surr2 = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high) * adv
+            pg_tok = -torch.min(surr1, surr2)
+            loss_tok = pg_tok
+
+            if beta_kl > 0.0:
+                log_r = torch.clamp(item["old_logp"] - new_logp, -10.0, 10.0)
+                kl_ref = torch.clamp(torch.exp(log_r) - log_r - 1.0, 0.0, 10.0)
+                loss_tok = loss_tok + beta_kl * kl_ref
+                kl_sum += float(kl_ref.sum().item())
+
+            if dcsd_kl is not None and distill_w > 0.0:
+                loss_tok = loss_tok + distill_w * dcsd_kl
+                dist_sum += float(dcsd_kl.sum().item())
+
+            loss = loss_tok.sum() / global_tok_mean
+            loss.backward()
+            pg_sum += float(pg_tok.sum().item())
+
+        if world_size > 1:
+            for p in all_trainable:
+                g_cpu = torch.zeros_like(p, device="cpu") if p.grad is None else p.grad.detach().cpu()
+                dist.all_reduce(g_cpu, op=dist.ReduceOp.SUM)
+                g_cpu.div_(world_size)
+                p.grad = g_cpu.to(p.device)
+
+        if global_tok_mean > 1.0 or prepared:
+            gnorm = float(torch.nn.utils.clip_grad_norm_(all_trainable, 1.0).item())
+            opt.step()
+        else:
+            gnorm = 0.0
+
+        # Gather metrics across replicas
+        metrics_vec = torch.tensor(
+            [
+                float(local_corr),
+                float(local_total),
+                float(local_think),
+                float(local_end),
+                float(pg_sum),
+                float(kl_sum),
+                float(dist_sum),
+                float(local_toks),
+            ],
+            dtype=torch.float64,
+        )
+        if world_size > 1:
+            dist.all_reduce(metrics_vec, op=dist.ReduceOp.SUM)
+
+        tot_r = max(1.0, metrics_vec[1].item())
+        tot_t = max(1.0, metrics_vec[7].item())
+        rec = {
+            "step": step,
+            "acc": round(100.0 * metrics_vec[0].item() / tot_r, 2),
+            "avg_think_toks": round(metrics_vec[2].item() / tot_r, 1),
+            "end_think_rate": round(100.0 * metrics_vec[3].item() / tot_r, 1),
+            "pg_loss": round(metrics_vec[4].item() / tot_t, 5),
+            "kl_ref": round(metrics_vec[5].item() / tot_t, 5),
+            "dcsd_kl": round(metrics_vec[6].item() / tot_t, 5),
+            "grad_norm": round(gnorm, 4),
+            "wall_s": round(time.perf_counter() - t0, 2),
+        }
+        if rank == 0:
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            print(json.dumps(rec), flush=True)
+            if step % int(args_dict["save_every"]) == 0 or step == int(args_dict["total_steps"]):
+                ckpt_p = out_dir / f"ckpt_step_{step:03d}.safetensors"
+                actor.save_alesha_v3_checkpoint(ckpt_p, step=step, extra_meta=rec)
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    if world_size > 1:
+        dist.destroy_process_group()
+
+
+def main() -> None:
+    mp.set_start_method("spawn", force=True)
+    ap = argparse.ArgumentParser(description="SelfLoop-RL trainer for Looped Qwen4-35B-A3B")
+    ap.add_argument("--model_path", required=True)
+    ap.add_argument("--init_ckpt", default="")
+    ap.add_argument("--train_jsonl", required=True)
+    ap.add_argument("--output_dir", required=True)
+    ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
+    ap.add_argument("--split_layer", type=int, default=20)
+    ap.add_argument("--experts_impl", default="grouped_mm", choices=["eager", "grouped_mm", "batched_mm"])
+    ap.add_argument("--ut_steps_student", type=int, default=3)
+    ap.add_argument("--ut_steps_teacher", type=int, default=5)
+    ap.add_argument("--distill_weight", type=float, default=0.05)
+    ap.add_argument("--beta_kl", type=float, default=0.005)
+    ap.add_argument("--eps_low", type=float, default=0.2)
+    ap.add_argument("--eps_high", type=float, default=0.28)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--gate_lr_mult", type=float, default=10.0)
+    ap.add_argument("--total_steps", type=int, default=40)
+    ap.add_argument("--prompts_per_replica", type=int, default=1)
+    ap.add_argument("--group_size", type=int, default=6)
+    ap.add_argument("--max_new_tokens", type=int, default=4096)
+    ap.add_argument("--max_seq_len", type=int, default=6144)
+    ap.add_argument("--temperature", type=float, default=0.7)
+    ap.add_argument("--top_p", type=float, default=0.95)
+    ap.add_argument("--top_k", type=int, default=20)
+    ap.add_argument("--reasoning_effort", default="")
+    ap.add_argument("--is_short", action="store_true", default=True)
+    ap.add_argument("--no_short", dest="is_short", action="store_false")
+    ap.add_argument("--target_think_tokens", type=int, default=700)
+    ap.add_argument("--len_ramp_tokens", type=int, default=2000)
+    ap.add_argument("--len_alpha", type=float, default=0.35)
+    ap.add_argument("--len_beta", type=float, default=0.35)
+    ap.add_argument("--min_correct_reward", type=float, default=0.55)
+    ap.add_argument("--max_correct_reward", type=float, default=1.35)
+    ap.add_argument("--unclosed_correct_reward", type=float, default=0.25)
+    ap.add_argument("--adv_norm", default="std", choices=["none", "std"])
+    ap.add_argument("--save_every", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
+    if len(gpus) < 2 or len(gpus) % 2 != 0:
+        raise ValueError(f"--gpus must contain an even number >= 2 of GPU IDs, got {gpus}")
+    pairs = [(gpus[i], gpus[i + 1]) for i in range(0, len(gpus), 2)]
+
+    prompts = [json.loads(l) for l in Path(args.train_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
+    port = _find_free_port()
+    args_dict = vars(args)
+
+    procs: List[mp.Process] = []
+    for r, pair in enumerate(pairs):
+        p = mp.Process(target=_train_worker, args=(r, len(pairs), pair, port, prompts, args_dict))
+        p.start()
+        procs.append(p)
+    for p in procs:
+        p.join()
+        if p.exitcode != 0:
+            raise RuntimeError(f"Training worker exited with code {p.exitcode}")
+
+
+if __name__ == "__main__":
+    main()

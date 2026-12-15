@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Evaluate Looped Qwen4-35B-A3B (qwen4_moe) across depths (e.g. T=1, 3, 5) via 2-GPU pipeline replicas.
+
+Example (8x H20 -> 4 parallel 2-GPU pipeline workers):
+  python scripts/eval_qwen4_loop.py \
+    --model_path /path/to/Qwen4-35B-A3B \
+    --ckpt /path/to/ckpt_best_alesha_v3.safetensors \
+    --eval_jsonl data/eval_240.jsonl \
+    --out_json results/qwen4_eval.json \
+    --arms t1:1:0.0,t3:3:0.0,t5:5:0.0 \
+    --gpus 0,1,2,3,4,5,6,7
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import multiprocessing as mp
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from selfloop_rl.rewards import check_math_main, clean_decoded_text, compute_think_stats
+
+
+def _mcnemar_exact(wins: int, losses: int) -> float:
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    k = min(wins, losses)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2.0**n)
+    return min(1.0, 2.0 * tail)
+
+
+def _parse_arms(spec: str) -> List[Tuple[str, int, float]]:
+    arms: List[Tuple[str, int, float]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        bits = part.split(":")
+        if len(bits) == 2:
+            arms.append((bits[0], int(bits[1]), 0.0))
+        elif len(bits) == 3:
+            arms.append((bits[0], int(bits[1]), float(bits[2])))
+        else:
+            raise ValueError(f"Invalid arm spec {part!r}; expected name:passes[:cd_omega]")
+    return arms
+
+
+def _worker_fn(
+    worker_idx: int,
+    n_workers: int,
+    gpu_pair: Tuple[int, int],
+    items: List[Dict[str, Any]],
+    arms: List[Tuple[str, int, float]],
+    args_dict: Dict[str, Any],
+    shard_dir: str,
+) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_pair[0]},{gpu_pair[1]}"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+    import torch
+    from transformers import AutoTokenizer
+    from selfloop_rl.qwen4_adapter import (
+        BatchedLoopedQwen4MoeGenerator,
+        LoopedQwen4Moe,
+        LoopNextConfig,
+        load_qwen4_moe_pipeline_2gpu,
+    )
+
+    tok = AutoTokenizer.from_pretrained(args_dict["model_path"], trust_remote_code=True)
+    end_think_id = tok.convert_tokens_to_ids("</think>")
+    if not isinstance(end_think_id, int) or end_think_id < 0:
+        end_think_id = 248069
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else 248044
+    eos_ids = [tok.eos_token_id or 248046, 248044]
+
+    pipe = load_qwen4_moe_pipeline_2gpu(
+        args_dict["model_path"],
+        split_layer=args_dict["split_layer"],
+        dev0="cuda:0",
+        dev1="cuda:1",
+        ple_device="cpu",
+        compute_dtype=torch.bfloat16,
+        experts_impl=args_dict["experts_impl"],
+    )
+
+    if args_dict["ckpt"]:
+        actor = LoopedQwen4Moe.from_checkpoint(pipe, args_dict["ckpt"], verify_sha256=True)
+    else:
+        cfg = pipe.text_model.config
+        lcfg = LoopNextConfig(
+            core_start=12,
+            core_end=28,
+            num_passes=3,
+            hc_count=int(cfg.hc_count),
+            hidden_size=int(cfg.hidden_size),
+            mixer_layers=(15, 19, 23, 27),
+        )
+        actor = LoopedQwen4Moe(pipe, lcfg)
+
+    gen = BatchedLoopedQwen4MoeGenerator(actor, pad_token_id=pad_id, eos_token_ids=eos_ids)
+
+    shard = items[worker_idx::n_workers]
+    prompt_ids: List[List[int]] = []
+    for it in shard:
+        msg = (
+            "Solve the following math problem step by step, and put your final answer within \\boxed{}.\n\n"
+            + it["problem"]
+        )
+        msgs = [{"role": "user", "content": msg}]
+        kw: Dict[str, Any] = {"enable_thinking": True}
+        if args_dict["reasoning_effort"]:
+            kw["reasoning_effort"] = args_dict["reasoning_effort"]
+        p_txt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **kw)
+        prompt_ids.append(tok.encode(p_txt, add_special_tokens=False))
+
+    bsz = int(args_dict["batch_size"])
+    for arm_name, num_passes, cd_omega in arms:
+        t0 = time.perf_counter()
+        records: List[Dict[str, Any]] = []
+        for b0 in range(0, len(shard), bsz):
+            sub_items = shard[b0 : b0 + bsz]
+            sub_pids = prompt_ids[b0 : b0 + bsz]
+            samples = gen.generate_batch(
+                sub_pids,
+                num_passes=num_passes,
+                loop_cd_omega=cd_omega,
+                max_new_tokens=args_dict["max_new_tokens"],
+                temperature=args_dict["temperature"],
+                top_p=args_dict["top_p"],
+                seed=args_dict["seed"] + b0,
+            )
+            for it, smp in zip(sub_items, samples):
+                txt = clean_decoded_text(tok.decode(smp.token_ids, skip_special_tokens=False))
+                stats = compute_think_stats(smp.token_ids, txt, end_think_id)
+                ok, reason = check_math_main(txt, str(it["answer"]))
+                records.append(
+                    {
+                        "id": it.get("id", ""),
+                        "suite": it.get("suite", "default"),
+                        "difficulty": it.get("difficulty", ""),
+                        "correct": bool(ok),
+                        "grade_status": reason,
+                        "finish_reason": smp.finish_reason,
+                        **stats,
+                        "text_tail": txt[-500:],
+                    }
+                )
+            if worker_idx == 0:
+                print(
+                    f"[eval:{arm_name}] worker 0 progress {min(b0 + bsz, len(shard))}/{len(shard)} "
+                    f"elapsed={time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
+
+        out_p = Path(shard_dir) / f"{arm_name}_rank{worker_idx}.json"
+        out_p.write_text(json.dumps({"wall_s": time.perf_counter() - t0, "records": records}), encoding="utf-8")
+
+
+def _summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    n = len(records)
+    if n == 0:
+        return {"n": 0, "acc": 0.0}
+    acc = 100.0 * sum(1 for r in records if r["correct"]) / n
+    avg_tot = sum(r["total_tokens"] for r in records) / n
+    avg_th = sum(r["think_tokens"] for r in records) / n
+    end_rate = 100.0 * sum(1 for r in records if r["has_end_think"]) / n
+    by_suite: Dict[str, Any] = {}
+    for s in sorted({r["suite"] for r in records}):
+        sub = [r for r in records if r["suite"] == s]
+        sn = len(sub)
+        by_suite[s] = {
+            "n": sn,
+            "acc": round(100.0 * sum(1 for r in sub if r["correct"]) / sn, 2),
+            "avg_total_toks": round(sum(r["total_tokens"] for r in sub) / sn, 1),
+            "avg_think_toks": round(sum(r["think_tokens"] for r in sub) / sn, 1),
+            "end_think_rate": round(100.0 * sum(1 for r in sub if r["has_end_think"]) / sn, 1),
+        }
+    return {
+        "n": n,
+        "acc": round(acc, 2),
+        "avg_total_toks": round(avg_tot, 1),
+        "avg_think_toks": round(avg_th, 1),
+        "end_think_rate": round(end_rate, 1),
+        "by_suite": by_suite,
+    }
+
+
+def main() -> None:
+    mp.set_start_method("spawn", force=True)
+    ap = argparse.ArgumentParser(description="Multi-depth evaluator for Looped Qwen4-35B-A3B")
+    ap.add_argument("--model_path", required=True)
+    ap.add_argument("--ckpt", default="", help="Path or HF repo:file to alesha_v3 safetensors adapter")
+    ap.add_argument("--eval_jsonl", required=True)
+    ap.add_argument("--out_json", required=True)
+    ap.add_argument("--arms", default="t1:1:0.0,t3:3:0.0,t5:5:0.0")
+    ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
+    ap.add_argument("--split_layer", type=int, default=20)
+    ap.add_argument("--experts_impl", default="grouped_mm", choices=["eager", "grouped_mm", "batched_mm"])
+    ap.add_argument("--batch_size", type=int, default=8)
+    ap.add_argument("--max_new_tokens", type=int, default=4096)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top_p", type=float, default=1.0)
+    ap.add_argument("--reasoning_effort", default="")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
+    if len(gpus) < 2 or len(gpus) % 2 != 0:
+        raise ValueError(f"--gpus must contain an even number >= 2 of GPU IDs, got {gpus}")
+    pairs = [(gpus[i], gpus[i + 1]) for i in range(0, len(gpus), 2)]
+
+    items = [json.loads(l) for l in Path(args.eval_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
+    if args.limit > 0:
+        items = items[: args.limit]
+    arms = _parse_arms(args.arms)
+
+    out_path = Path(args.out_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    shard_dir = out_path.parent / f".{out_path.stem}_shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+
+    args_dict = vars(args)
+    procs: List[mp.Process] = []
+    for idx, pair in enumerate(pairs):
+        p = mp.Process(
+            target=_worker_fn,
+            args=(idx, len(pairs), pair, items, arms, args_dict, str(shard_dir)),
+        )
+        p.start()
+        procs.append(p)
+    for p in procs:
+        p.join()
+        if p.exitcode != 0:
+            raise RuntimeError(f"Worker exited with code {p.exitcode}")
+
+    report: Dict[str, Any] = {
+        "model_path": args.model_path,
+        "ckpt": args.ckpt,
+        "eval_jsonl": args.eval_jsonl,
+        "n_items": len(items),
+        "arms": {},
+    }
+    arm_records: Dict[str, List[Dict[str, Any]]] = {}
+    for arm_name, num_passes, cd_omega in arms:
+        # Interleave shard records back to original order
+        by_rank = [
+            json.loads((shard_dir / f"{arm_name}_rank{r}.json").read_text(encoding="utf-8"))
+            for r in range(len(pairs))
+        ]
+        merged: List[Dict[str, Any]] = []
+        max_len = max(len(x["records"]) for x in by_rank)
+        for j in range(max_len):
+            for r in range(len(pairs)):
+                if j < len(by_rank[r]["records"]):
+                    merged.append(by_rank[r]["records"][j])
+        arm_records[arm_name] = merged
+        summary = _summarize(merged)
+        summary["num_passes"] = num_passes
+        summary["cd_omega"] = cd_omega
+        summary["wall_s"] = round(max(x["wall_s"] for x in by_rank), 1)
+        report["arms"][arm_name] = summary
+
+    if arms:
+        ref_name = arms[0][0]
+        ref_recs = arm_records[ref_name]
+        for arm_name, _, _ in arms[1:]:
+            recs = arm_records[arm_name]
+            wins = sum(1 for a, b in zip(ref_recs, recs) if (not a["correct"]) and b["correct"])
+            losses = sum(1 for a, b in zip(ref_recs, recs) if a["correct"] and (not b["correct"]))
+            report["arms"][arm_name][f"vs_{ref_name}"] = {
+                "wins": wins,
+                "losses": losses,
+                "mcnemar_p": round(_mcnemar_exact(wins, losses), 5),
+            }
+
+    report["records_by_arm"] = arm_records
+    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    compact = {k: v for k, v in report.items() if k != "records_by_arm"}
+    print(json.dumps(compact, ensure_ascii=False, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()

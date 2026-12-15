@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "selfloop-rl"
+version = "0.1.0"
+description = "SelfLoop-RL: Folding Explicit Chain-of-Thought into Latent Loops via Length-Constrained RLVR and Bounded Depth-Cross Self-Distillation"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=4.57.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.26.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+math = [
+    "math-verify>=0.8.0",
+]
+qwen4 = [
+    "transformers>=5.26.0,<5.28",
+    "flash-linear-attention>=0.2.0",
+    "fla-core>=0.4.0",
+    "einops>=0.8.0",
+    "math-verify>=0.8.0",
+]
+vllm = [
+    "vllm>=0.11.2",
+]
+analysis = [
+    "openai>=1.50.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.entry-points."vllm.general_plugins"]
+selfloop_qwen4 = "selfloop_rl.qwen4_adapter.vllm_plugin:register"
+
+[tool.hatch.build.targets.wheel]
+packages = ["selfloop_rl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
