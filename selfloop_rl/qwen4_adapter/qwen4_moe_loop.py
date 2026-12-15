@@ -409,12 +409,7 @@ def load_qwen4_moe_pipeline_2gpu(
             )
             ng.ngram_heads_vocab_sizes = nn.Buffer(torch.tensor(ng.head_vocab_sizes, dtype=torch.long, device=ldev))
             ng.ngram_heads_offsets = nn.Buffer(torch.tensor(ng.head_offsets, dtype=torch.long, device=ldev))
-            ng.ngram_embedding = nn.Embedding(
-                ng.ngram_embedding.num_embeddings,
-                ng.ngram_embedding.embedding_dim,
-                dtype=compute_dtype,
-                device=ple_d,
-            )
+            _allocate_module_tensors(ng.ngram_embedding, ple_d, compute_dtype)
 
     # Build target parameter map
     param_map: Dict[str, torch.Tensor] = {"lm_head.weight": lm_head.weight}
