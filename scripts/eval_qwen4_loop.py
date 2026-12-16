@@ -58,13 +58,13 @@ def _parse_arms(spec: str) -> List[Tuple[str, int, float]]:
 def _worker_fn(
     worker_idx: int,
     n_workers: int,
-    gpu_pair: Tuple[int, int],
+    gpu_group: Tuple[int, ...],
     items: List[Dict[str, Any]],
     arms: List[Tuple[str, int, float]],
     args_dict: Dict[str, Any],
     shard_dir: str,
 ) -> None:
-    os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_pair[0]},{gpu_pair[1]}"
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpu_group)
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     import torch
@@ -83,12 +83,13 @@ def _worker_fn(
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 248044
     eos_ids = [tok.eos_token_id or 248046, 248044]
 
+    dev1 = "cuda:0" if len(gpu_group) == 1 else "cuda:1"
     pipe = load_qwen4_moe_pipeline_2gpu(
         args_dict["model_path"],
         split_layer=args_dict["split_layer"],
         dev0="cuda:0",
-        dev1="cuda:1",
-        ple_device="cpu",
+        dev1=dev1,
+        ple_device=args_dict["ple_device"],
         compute_dtype=torch.bfloat16,
         experts_impl=args_dict["experts_impl"],
     )
@@ -204,23 +205,35 @@ def main() -> None:
     ap.add_argument("--out_json", required=True)
     ap.add_argument("--arms", default="t1:1:0.0,t3:3:0.0,t5:5:0.0")
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
+    ap.add_argument("--gpus_per_replica", type=int, default=2, choices=[1, 2])
     ap.add_argument("--split_layer", type=int, default=20)
+    ap.add_argument("--ple_device", default="cpu")
     ap.add_argument("--experts_impl", default="grouped_mm", choices=["eager", "grouped_mm", "batched_mm"])
     ap.add_argument("--batch_size", type=int, default=8)
     ap.add_argument("--max_new_tokens", type=int, default=4096)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top_p", type=float, default=1.0)
     ap.add_argument("--reasoning_effort", default="")
+    ap.add_argument("--suite", default="", help="Optional comma-separated suite filter (e.g. aime)")
+    ap.add_argument("--item_start", type=int, default=0)
+    ap.add_argument("--item_end", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
-    if len(gpus) < 2 or len(gpus) % 2 != 0:
-        raise ValueError(f"--gpus must contain an even number >= 2 of GPU IDs, got {gpus}")
-    pairs = [(gpus[i], gpus[i + 1]) for i in range(0, len(gpus), 2)]
+    gpr = int(args.gpus_per_replica)
+    if len(gpus) < gpr or len(gpus) % gpr != 0:
+        raise ValueError(f"--gpus count ({len(gpus)}) must be divisible by --gpus_per_replica ({gpr})")
+    pairs = [tuple(gpus[i : i + gpr]) for i in range(0, len(gpus), gpr)]
 
     items = [json.loads(l) for l in Path(args.eval_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
+    if args.suite:
+        wanted = {s.strip() for s in args.suite.split(",") if s.strip()}
+        items = [it for it in items if it.get("suite", "default") in wanted]
+    if args.item_start > 0 or args.item_end > 0:
+        end_i = args.item_end if args.item_end > 0 else len(items)
+        items = items[args.item_start : end_i]
     if args.limit > 0:
         items = items[: args.limit]
     arms = _parse_arms(args.arms)

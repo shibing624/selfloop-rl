@@ -82,12 +82,12 @@ def _chunked_resp_logprob_and_kl(
 def _train_worker(
     rank: int,
     world_size: int,
-    gpu_pair: Tuple[int, int],
+    gpu_group: Tuple[int, ...],
     master_port: int,
     prompts: List[Dict[str, Any]],
     args_dict: Dict[str, Any],
 ) -> None:
-    os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_pair[0]},{gpu_pair[1]}"
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in gpu_group)
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     if world_size > 1:
@@ -117,12 +117,13 @@ def _train_worker(
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 248044
     eos_ids = [tok.eos_token_id or 248046, 248044]
 
+    dev1 = "cuda:0" if len(gpu_group) == 1 else "cuda:1"
     pipe = load_qwen4_moe_pipeline_2gpu(
         args_dict["model_path"],
         split_layer=args_dict["split_layer"],
         dev0="cuda:0",
-        dev1="cuda:1",
-        ple_device="cpu",
+        dev1=dev1,
+        ple_device=args_dict["ple_device"],
         compute_dtype=torch.bfloat16,
         experts_impl=args_dict["experts_impl"],
     )
@@ -160,6 +161,8 @@ def _train_worker(
     ut_s = int(args_dict["ut_steps_student"])
     ut_t = int(args_dict["ut_steps_teacher"])
     distill_w = float(args_dict["distill_weight"])
+    skip_zero_adv_dcsd = bool(args_dict["skip_zero_adv_dcsd"])
+    rollout_mb = int(args_dict["rollout_micro_batch"])
     beta_kl = float(args_dict["beta_kl"])
     eps_low = float(args_dict["eps_low"])
     eps_high = float(args_dict["eps_high"])
@@ -171,7 +174,11 @@ def _train_worker(
     rng = random.Random(int(args_dict["seed"]) + rank * 131)
     log_path = out_dir / "train_metrics.jsonl"
 
-    for step in range(1, int(args_dict["total_steps"]) + 1):
+    init_step = int(args_dict["init_step"])
+    for _ in range(init_step * p_per_rep):
+        rng.randrange(len(prompts))
+
+    for step in range(init_step + 1, int(args_dict["total_steps"]) + 1):
         t0 = time.perf_counter()
         batch_items = [prompts[rng.randrange(len(prompts))] for _ in range(p_per_rep)]
 
@@ -191,15 +198,30 @@ def _train_worker(
         # 1. Rollout with student T
         actor.eval()
         expanded_pids = [p for p in prompt_ids_list for _ in range(group_sz)]
-        samples = gen.generate_batch(
-            expanded_pids,
-            num_passes=ut_s,
-            max_new_tokens=args_dict["max_new_tokens"],
-            temperature=args_dict["temperature"],
-            top_p=args_dict["top_p"],
-            top_k=args_dict["top_k"],
-            seed=seed + step * 37,
-        )
+        if rollout_mb > 0 and len(expanded_pids) > rollout_mb:
+            samples = []
+            for mb0 in range(0, len(expanded_pids), rollout_mb):
+                samples.extend(
+                    gen.generate_batch(
+                        expanded_pids[mb0 : mb0 + rollout_mb],
+                        num_passes=ut_s,
+                        max_new_tokens=args_dict["max_new_tokens"],
+                        temperature=args_dict["temperature"],
+                        top_p=args_dict["top_p"],
+                        top_k=args_dict["top_k"],
+                        seed=seed + step * 37 + mb0,
+                    )
+                )
+        else:
+            samples = gen.generate_batch(
+                expanded_pids,
+                num_passes=ut_s,
+                max_new_tokens=args_dict["max_new_tokens"],
+                temperature=args_dict["temperature"],
+                top_p=args_dict["top_p"],
+                top_k=args_dict["top_k"],
+                seed=seed + step * 37,
+            )
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -245,7 +267,9 @@ def _train_worker(
                 full = (r["prompt_ids"] + list(r["token_ids"]))[:max_seq_len]
                 if len(full) <= len(r["prompt_ids"]) + 1:
                     continue
-                if abs(r["advantage"]) < 1e-4 and not (distill_w > 0.0 and r["correct"] > 0.5):
+                if abs(r["advantage"]) < 1e-4 and (
+                    skip_zero_adv_dcsd or not (distill_w > 0.0 and r["correct"] > 0.5)
+                ):
                     continue
                 rollout_rows.append(
                     {
@@ -399,19 +423,24 @@ def main() -> None:
     ap.add_argument("--train_jsonl", required=True)
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
+    ap.add_argument("--gpus_per_replica", type=int, default=2, choices=[1, 2])
     ap.add_argument("--split_layer", type=int, default=20)
+    ap.add_argument("--ple_device", default="cpu")
     ap.add_argument("--experts_impl", default="grouped_mm", choices=["eager", "grouped_mm", "batched_mm"])
     ap.add_argument("--ut_steps_student", type=int, default=3)
     ap.add_argument("--ut_steps_teacher", type=int, default=5)
     ap.add_argument("--distill_weight", type=float, default=0.05)
+    ap.add_argument("--skip_zero_adv_dcsd", action="store_true", default=False)
     ap.add_argument("--beta_kl", type=float, default=0.005)
     ap.add_argument("--eps_low", type=float, default=0.2)
     ap.add_argument("--eps_high", type=float, default=0.28)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--gate_lr_mult", type=float, default=10.0)
     ap.add_argument("--total_steps", type=int, default=40)
+    ap.add_argument("--init_step", type=int, default=0)
     ap.add_argument("--prompts_per_replica", type=int, default=1)
     ap.add_argument("--group_size", type=int, default=6)
+    ap.add_argument("--rollout_micro_batch", type=int, default=0)
     ap.add_argument("--max_new_tokens", type=int, default=4096)
     ap.add_argument("--max_seq_len", type=int, default=6144)
     ap.add_argument("--temperature", type=float, default=0.7)
@@ -433,9 +462,10 @@ def main() -> None:
     args = ap.parse_args()
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
-    if len(gpus) < 2 or len(gpus) % 2 != 0:
-        raise ValueError(f"--gpus must contain an even number >= 2 of GPU IDs, got {gpus}")
-    pairs = [(gpus[i], gpus[i + 1]) for i in range(0, len(gpus), 2)]
+    gpr = int(args.gpus_per_replica)
+    if len(gpus) < gpr or len(gpus) % gpr != 0:
+        raise ValueError(f"--gpus count ({len(gpus)}) must be divisible by --gpus_per_replica ({gpr})")
+    pairs = [tuple(gpus[i : i + gpr]) for i in range(0, len(gpus), gpr)]
 
     prompts = [json.loads(l) for l in Path(args.train_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
     port = _find_free_port()

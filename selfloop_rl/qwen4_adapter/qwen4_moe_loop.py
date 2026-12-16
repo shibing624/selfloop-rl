@@ -1150,9 +1150,11 @@ class BatchedLoopedQwen4MoeGenerator:
         base_cache = DynamicCache(config=self.model.config)
         extra_caches = [DynamicCache(config=self.model.config) for _ in range(max(0, T - 1))]
 
-        gen_rng = torch.Generator(device="cpu").manual_seed(int(seed))
+        sample_dev = self.model.dev1
+        gen_rng = torch.Generator(device=sample_dev).manual_seed(int(seed))
         eos_set = set(self.eos_token_ids)
         finished = [False] * bsz
+        active_idx = list(range(bsz))
         out_tokens: List[List[int]] = [[] for _ in range(bsz)]
 
         logits = self._step_forward(
@@ -1168,7 +1170,7 @@ class BatchedLoopedQwen4MoeGenerator:
 
         cur_pos = pos_1d[:, -1:].clone()
         for _step in range(int(max_new_tokens)):
-            lg = logits.float().cpu()
+            lg = logits.float()
             if temperature <= 0.0:
                 next_ids = lg.argmax(dim=-1)
             else:
@@ -1187,24 +1189,34 @@ class BatchedLoopedQwen4MoeGenerator:
                 probs = F.softmax(scaled, dim=-1)
                 next_ids = torch.multinomial(probs, num_samples=1, generator=gen_rng).squeeze(-1)
 
-            all_done = True
-            for i in range(bsz):
-                if finished[i]:
-                    continue
-                tid = int(next_ids[i].item())
-                out_tokens[i].append(tid)
+            tids_cpu = next_ids.detach().to("cpu", non_blocking=False).tolist()
+            keep_local: List[int] = []
+            for k, orig_i in enumerate(active_idx):
+                tid = int(tids_cpu[k])
+                out_tokens[orig_i].append(tid)
                 if tid in eos_set:
-                    finished[i] = True
+                    finished[orig_i] = True
                 else:
-                    all_done = False
+                    keep_local.append(k)
 
-            if all_done or _step == int(max_new_tokens) - 1:
+            if not keep_local or _step == int(max_new_tokens) - 1:
                 break
 
-            next_in = next_ids.unsqueeze(-1)
-            attn_mask = torch.cat([attn_mask, torch.ones((bsz, 1), dtype=torch.long)], dim=1)
+            if len(keep_local) < len(active_idx):
+                keep_t = torch.tensor(keep_local, dtype=torch.long)
+                active_idx = [active_idx[k] for k in keep_local]
+                next_ids = next_ids[keep_t.to(next_ids.device)]
+                attn_mask = attn_mask[keep_t]
+                cur_pos = cur_pos[keep_t]
+                base_cache.reorder_cache(keep_t)
+                for ec in extra_caches:
+                    ec.reorder_cache(keep_t)
+
+            cur_bsz = len(active_idx)
+            next_in = next_ids.detach().cpu().unsqueeze(-1)
+            attn_mask = torch.cat([attn_mask, torch.ones((cur_bsz, 1), dtype=torch.long)], dim=1)
             cur_pos = cur_pos + 1
-            next_pos3 = cur_pos.unsqueeze(0).expand(3, bsz, 1)
+            next_pos3 = cur_pos.unsqueeze(0).expand(3, cur_bsz, 1)
             logits = self._step_forward(
                 next_in,
                 attn_mask,
