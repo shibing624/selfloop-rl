@@ -12,6 +12,7 @@ Freezes 100% of the 35B MoE backbone and trains only the 12.8M Pure-Recurrence A
 from __future__ import annotations
 
 import argparse
+import datetime
 import gc
 import json
 import math
@@ -96,6 +97,7 @@ def _train_worker(
             init_method=f"tcp://127.0.0.1:{master_port}",
             rank=rank,
             world_size=world_size,
+            timeout=datetime.timedelta(hours=2),
         )
 
     from transformers import AutoTokenizer
