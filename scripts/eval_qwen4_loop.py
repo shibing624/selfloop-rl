@@ -18,7 +18,9 @@ import json
 import math
 import multiprocessing as mp
 import os
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -240,49 +242,51 @@ def main() -> None:
 
     out_path = Path(args.out_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    shard_dir = out_path.parent / f".{out_path.stem}_shards"
-    shard_dir.mkdir(parents=True, exist_ok=True)
+    shard_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.stem}_shards_", dir=str(out_path.parent)))
 
     args_dict = vars(args)
-    procs: List[mp.Process] = []
-    for idx, pair in enumerate(pairs):
-        p = mp.Process(
-            target=_worker_fn,
-            args=(idx, len(pairs), pair, items, arms, args_dict, str(shard_dir)),
-        )
-        p.start()
-        procs.append(p)
-    for p in procs:
-        p.join()
-        if p.exitcode != 0:
-            raise RuntimeError(f"Worker exited with code {p.exitcode}")
+    try:
+        procs: List[mp.Process] = []
+        for idx, pair in enumerate(pairs):
+            p = mp.Process(
+                target=_worker_fn,
+                args=(idx, len(pairs), pair, items, arms, args_dict, str(shard_dir)),
+            )
+            p.start()
+            procs.append(p)
+        for p in procs:
+            p.join()
+            if p.exitcode != 0:
+                raise RuntimeError(f"Worker exited with code {p.exitcode}")
 
-    report: Dict[str, Any] = {
-        "model_path": args.model_path,
-        "ckpt": args.ckpt,
-        "eval_jsonl": args.eval_jsonl,
-        "n_items": len(items),
-        "arms": {},
-    }
-    arm_records: Dict[str, List[Dict[str, Any]]] = {}
-    for arm_name, num_passes, cd_omega in arms:
-        # Interleave shard records back to original order
-        by_rank = [
-            json.loads((shard_dir / f"{arm_name}_rank{r}.json").read_text(encoding="utf-8"))
-            for r in range(len(pairs))
-        ]
-        merged: List[Dict[str, Any]] = []
-        max_len = max(len(x["records"]) for x in by_rank)
-        for j in range(max_len):
-            for r in range(len(pairs)):
-                if j < len(by_rank[r]["records"]):
-                    merged.append(by_rank[r]["records"][j])
-        arm_records[arm_name] = merged
-        summary = _summarize(merged)
-        summary["num_passes"] = num_passes
-        summary["cd_omega"] = cd_omega
-        summary["wall_s"] = round(max(x["wall_s"] for x in by_rank), 1)
-        report["arms"][arm_name] = summary
+        report: Dict[str, Any] = {
+            "model_path": args.model_path,
+            "ckpt": args.ckpt,
+            "eval_jsonl": args.eval_jsonl,
+            "n_items": len(items),
+            "arms": {},
+        }
+        arm_records: Dict[str, List[Dict[str, Any]]] = {}
+        for arm_name, num_passes, cd_omega in arms:
+            # Interleave shard records back to original order
+            by_rank = [
+                json.loads((shard_dir / f"{arm_name}_rank{r}.json").read_text(encoding="utf-8"))
+                for r in range(len(pairs))
+            ]
+            merged: List[Dict[str, Any]] = []
+            max_len = max(len(x["records"]) for x in by_rank)
+            for j in range(max_len):
+                for r in range(len(pairs)):
+                    if j < len(by_rank[r]["records"]):
+                        merged.append(by_rank[r]["records"][j])
+            arm_records[arm_name] = merged
+            summary = _summarize(merged)
+            summary["num_passes"] = num_passes
+            summary["cd_omega"] = cd_omega
+            summary["wall_s"] = round(max(x["wall_s"] for x in by_rank), 1)
+            report["arms"][arm_name] = summary
+    finally:
+        shutil.rmtree(shard_dir, ignore_errors=True)
 
     if arms:
         ref_name = arms[0][0]
