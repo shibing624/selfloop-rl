@@ -1,0 +1,63 @@
+site_name: SelfLoop-RL
+site_description: Folding Explicit Chain-of-Thought into Latent Loops via Length-Constrained RLVR and Bounded Depth-Cross Self-Distillation
+site_url: https://shibing624.github.io/selfloop-rl
+repo_url: https://github.com/shibing624/selfloop-rl
+repo_name: shibing624/selfloop-rl
+edit_uri: blob/main/docs/
+
+theme:
+  name: material
+  language: zh
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.expand
+    - navigation.sections
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: 切换到深色
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: 切换到浅色
+  icon:
+    repo: fontawesome/brands/github
+
+nav:
+  - 首页: index.md
+  - 快速开始:
+      - 开源模型库: models.md
+      - 环境安装: getting-started/installation.md
+      - 推理与评测（HF 模型）: getting-started/inference.md
+  - 核心方法与实验:
+      - 方法原理（Short-GRPO + DCSD）: guides/method.md
+      - 评测结果与深度分析: guides/benchmarks.md
+      - 训练复现（进阶）: guides/training.md
+      - 机理探测与效率分析: guides/mechanisms.md
+
+markdown_extensions:
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.inlinehilite
+  - admonition
+  - pymdownx.details
+  - tables
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+
+plugins:
+  - search

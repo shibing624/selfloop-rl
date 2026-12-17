@@ -3,18 +3,18 @@
 <p align="center"><b>把显式长思维链折叠进隐式循环深度里。</b><br />面向循环语言模型（<code>Ouro-1.4B</code>、<code>Ouro-2.6B</code> 与 <code>Qwen4-35B-A3B</code>）的后训练框架，融合非饱和长度约束 RLVR 与跨深度自蒸馏（DCSD）。</p>
 
 <h3 align="center">
+  <a href="https://shibing624.github.io/selfloop-rl">📖 使用文档</a>
+  &nbsp;·&nbsp;
   <a href="#开源模型">🤗 Hugging Face 模型</a>
   &nbsp;·&nbsp;
   <a href="#快速开始">🚀 快速开始</a>
-  &nbsp;·&nbsp;
-  <a href="#核心评测结果">📊 核心评测结果</a>
 </h3>
 
 <p align="center">PyTorch · vLLM · 循环深度 Transformer · 冻结骨干 MoE 循环适配器</p>
 
 <p align="center">
   <a href="https://github.com/shibing624/selfloop-rl"><img src="https://img.shields.io/github/stars/shibing624/selfloop-rl?style=social" alt="GitHub stars" /></a>
-  <a href="https://github.com/shibing624/selfloop-rl/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License MIT" /></a>
+  <a href="https://github.com/shibing624/selfloop-rl/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
   <a href="https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-3%20Models-yellow.svg" alt="Hugging Face Models" /></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+" /></a>
 </p>
@@ -58,18 +58,6 @@
 `scripts/analyze_mechanisms.py` 内置两套可复现机理诊断工具：
 - **`loop_probe`**：跨循环步（$T=1 \dots 8$）的隐状态收敛距离、余弦相似度与 Logit-Lens 置信度探测。
 - **`llm_taxonomy`**：将每条 `<think>` 推理轨迹按句拆解为 `problem_setup`、`core_derivation`、`self_correction`、`superfluous_verification` 与 `discourse_scaffold` 五类。
-
----
-
-## 方法对比
-
-| | SelfLoop-RL（本仓库） | 未压缩循环基线 | 朴素长度惩罚 | 传统 CoT RL |
-| :--- | :---: | :---: | :---: | :---: |
-| **隐式循环深度复用（$T \cdot L_{\text{core}}$）** | ✅ 保留并强化 | ✅ 未充分压缩 | ⚠️ 易退化绕过循环 | ❌ 仅单次前向 |
-| **显式 `<think>` 冗余压缩** | ✅ 减少 `24% ~ 34%` | ❌ 过度复核冗余 | ⚠️ 难题易坍缩 | ❌ 长度膨胀 |
-| **跨深度自蒸馏（DCSD）** | ✅ $T_{\text{teacher}} \to T_{\text{student}}$ | ❌ | ❌ | ❌ |
-| **35B 混合 MoE 轻量适配（`12.8M`）** | ✅ 冻结骨干即可 RL | 仅 SFT（`alesha_v3`） | ❌ | ❌ 全量微调成本极高 |
-| **零代码 RL 跨领域迁移** | ✅ `+2.0 ~ +2.4 pp` | 基线水平 | ❌ 常见掉点 | ⚠️ 偏重同域 |
 
 ---
 
@@ -118,10 +106,54 @@ pytest -q
 
 ## 快速开始
 
-### 1. 训练与评测 Ouro（`1.4B` / `2.6B`）
+### 1. 直接使用 Hugging Face 已开源模型推理与评测（推荐优先）
+
+#### A. 使用 `SelfLoop-Ouro-1.4B` / `SelfLoop-Ouro-2.6B`（`transformers` 推理）
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model_id = "shibing624/SelfLoop-Ouro-2.6B"  # 或 "shibing624/SelfLoop-Ouro-1.4B"
+tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(
+    model_id, trust_remote_code=True, torch_dtype="bfloat16", device_map="auto"
+)
+
+messages = [{"role": "user", "content": "Solve: x^2 - 5x + 6 = 0"}]
+prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+inputs = tok(prompt, return_tensors="pt").to(model.device)
+out = model.generate(**inputs, max_new_tokens=4096, do_sample=False)
+print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+```
+
+使用 `vLLM` 批量评测数学数据集：
 
 ```bash
-# 8 卡训练 SelfLoop-RL（4 卡训练 + 4 卡 vLLM 采样）
+python scripts/eval_math_vllm.py \
+  --model_path shibing624/SelfLoop-Ouro-2.6B \
+  --eval_jsonl data/eval_240.jsonl \
+  --out_json results/ouro2p6b_selfloop.json \
+  --mode standard --ut_steps 4 --max_new_tokens 4096 --world_size 8
+```
+
+#### B. 使用 `SelfLoop-Qwen4-35B-A3B`（`12.8M` 纯循环适配器）
+
+`--ckpt` 原生支持从 Hugging Face `repo_id:filename` 直接拉取权重（需先安装 `pip install -e ".[qwen4]"`）：
+
+```bash
+python scripts/eval_qwen4_loop.py \
+  --model_path Qwen/Qwen4-35B-A3B \
+  --ckpt shibing624/SelfLoop-Qwen4-35B-A3B:ckpt_step_040.safetensors \
+  --eval_jsonl data/eval_240.jsonl \
+  --out_json results/qwen4_selfloop_eval.json \
+  --arms t1:1:0.0,t3:3:0.0,t5:5:0.0 \
+  --gpus 0,1,2,3,4,5,6,7 --gpus_per_replica 1
+```
+
+### 2. 进阶：训练复现（`Ouro` 与 `Qwen4-35B-A3B`）
+
+```bash
+# 1) 训练 Ouro-1.4B / Ouro-2.6B（4 卡训练 + 4 卡 vLLM 采样）
 python scripts/train_ouro_selfloop.py \
   --model_path ByteDance/Ouro-1.4B-Thinking \
   --train_jsonl data/train.jsonl \
@@ -129,39 +161,17 @@ python scripts/train_ouro_selfloop.py \
   --output_dir runs/ouro1p4b_selfloop \
   --algo short_grpo --ut_steps_student 4 --target_think_tokens 600 --len_ramp_tokens 2000 --adv_norm std
 
-# 使用 vLLM 评测开源权重
-python scripts/eval_math_vllm.py \
-  --model_path shibing624/SelfLoop-Ouro-1.4B \
-  --eval_jsonl data/eval_240.jsonl \
-  --out_json results/ouro1p4b_selfloop_s30.json \
-  --mode standard --ut_steps 4 --max_new_tokens 4096 --world_size 8
-```
-
-### 2. 评测与训练 `SelfLoop-Qwen4-35B-A3B`（`qwen4_moe`）
-
-`selfloop_rl/qwen4_adapter/` 基于 `transformers>=5.26.0` 封装 `Qwen4MoeForConditionalGeneration`，支持单卡（`--gpus_per_replica 1`，将 40.96 GB layer-1 PLE N-gram 表驻留主机 CPU 内存，可在 96 GiB H20/H100 上 8 副本并发）与双卡流水线（`--gpus_per_replica 2`）。
-
-```bash
-# 第一步：多副本成对深度评测 (T=1, T=3, T=5)
-python scripts/eval_qwen4_loop.py \
-  --model_path Qwen/Qwen4-35B-A3B \
-  --ckpt /path/to/ckpt_step_040.safetensors \
-  --eval_jsonl data/eval_240.jsonl \
-  --out_json results/qwen4_eval_t1_t3_t5.json \
-  --arms t1:1:0.0,t3:3:0.0,t5:5:0.0 \
-  --gpus 0,1,2,3,4,5,6,7 --gpus_per_replica 1
-
-# 第二步：冻结 35B 骨干，仅训练 12.8M 纯循环适配器
+# 2) 冻结 35B 骨干，训练 Qwen4-35B-A3B 12.8M 纯循环适配器（DCSD T=5 -> T=3）
 python scripts/train_qwen4_selfloop.py \
   --model_path Qwen/Qwen4-35B-A3B \
-  --init_ckpt /path/to/ckpt_best_alesha_v3.safetensors \
+  --init_ckpt sliderforthewin/Looped-Qwen4-35B-A3B:ckpt_best_alesha_v3.safetensors \
   --train_jsonl data/train.jsonl \
   --output_dir runs/selfloop_qwen4_35b_a3b \
   --gpus 0,1,2,3,4,5,6,7 --gpus_per_replica 2 \
   --ut_steps_student 3 --ut_steps_teacher 5 --distill_weight 0.05
 ```
 
-### 3. 机理分析（`loop_probe` 与 LLM 语义轨迹拆解）
+### 3. 进阶：机理分析（`loop_probe` 与 LLM 语义轨迹拆解）
 
 ```bash
 # 隐状态跨步收敛与 Logit-Lens 探针
@@ -179,23 +189,11 @@ python scripts/analyze_mechanisms.py \
   --out_json results/llm_taxonomy.json
 ```
 
-### 4. 仓库目录结构
+---
 
-```text
-selfloop-rl/
-├── selfloop_rl/
-│   ├── rewards.py                  # 长度塑形奖励、组内 std 优势归一化与 math_verify 判分
-│   └── qwen4_adapter/              # 冻结骨干纯循环适配器与 vLLM 插件
-├── scripts/
-│   ├── train_ouro_selfloop.py      # Ouro-1.4B & Ouro-2.6B Short-GRPO / DCSD 训练脚本
-│   ├── train_qwen4_selfloop.py     # Qwen4-35B-A3B 适配器 Short-GRPO + DCSD 训练脚本
-│   ├── eval_math_vllm.py           # 基于 vLLM 的数学评测脚本
-│   ├── eval_qwen4_loop.py          # Qwen4 多副本成对深度评测脚本
-│   ├── eval_code_ood.py            # HumanEval 与 MBPP+ 零样本代码评测
-│   ├── analyze_mechanisms.py       # 隐状态 loop_probe 与 LLM 语义轨迹分类
-│   └── profile_system_efficiency.py
-└── tests/                          # 奖励计算与 Qwen4 适配器单元测试
-```
+## 文档导航
+
+- **完整文档主页**：**https://shibing624.github.io/selfloop-rl**
 
 ---
 
@@ -209,14 +207,35 @@ selfloop-rl/
 
 ## 社区与支持
 
-> 如果 SelfLoop-RL 对你的研究或工程有帮助，欢迎点个 ⭐ Star 支持！
+> 如果 SelfLoop-RL 帮到了你，欢迎点个 ⭐ Star，让更多人看到！
 
-- **问题反馈与建议：** [GitHub Issues](https://github.com/shibing624/selfloop-rl/issues)
-- **开源模型权重：** [Hugging Face (`shibing624`)](https://huggingface.co/shibing624)
+- **问题反馈与建议** — [GitHub Issues](https://github.com/shibing624/selfloop-rl/issues)
+- **微信交流群** — 添加微信号 `xuming624`，备注 `llm` 加入技术交流群
+
+<img src="https://raw.githubusercontent.com/shibing624/agentica/main/docs/assets/wechat.jpeg" width="200" alt="微信群二维码" />
 
 ---
 
-## 开源协议与致谢
+## 引用
 
-- 本仓库采用 [MIT License](LICENSE) 开源。
-- `selfloop_rl/qwen4_adapter/` 与 `selfloop_rl/qwen4_adapter/vllm_plugin/` 中的循环深度适配器原语与 vLLM 插件改编自 [`jasontitus/loopedqwen-next`](https://github.com/jasontitus/loopedqwen-next) 与 [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)（Copyright (c) 2026 Jason Titus, MIT License），详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+暂空，论文即将上传至 GitHub 与 arXiv。
+
+---
+
+## 许可证
+
+[Apache License 2.0](https://github.com/shibing624/selfloop-rl/blob/main/LICENSE)
+
+---
+
+## 贡献
+
+欢迎贡献！请查看 [CONTRIBUTING.md](https://github.com/shibing624/selfloop-rl/blob/main/CONTRIBUTING.md)。
+
+---
+
+## 致谢
+
+- [ByteDance/Ouro](https://huggingface.co/ByteDance/Ouro-2.6B-Thinking)（`Ouro-1.4B-Thinking` 与 `Ouro-2.6B-Thinking`）
+- [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) 与 [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)
+- [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
