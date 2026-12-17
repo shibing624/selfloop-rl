@@ -44,6 +44,14 @@ print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True
 
 ---
 
+## 核心评测概览
+
+<p align="center">
+  <img src="assets/benchmark_selfloop.png" width="880" alt="SelfLoop-RL 评测结果直方图" />
+</p>
+
+---
+
 ## 文档导航
 
 ### 快速开始

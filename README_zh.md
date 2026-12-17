@@ -66,6 +66,10 @@
 
 ## 核心评测结果
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/shibing624/selfloop-rl/main/docs/assets/benchmark_selfloop.png" width="880" alt="SelfLoop-RL 评测结果直方图" />
+</p>
+
 ### 1. `Ouro-1.4B` 与 `Ouro-2.6B`（贪心解码 `temperature = 0.0`，`max_new_tokens = 4096`）
 
 | 模型 | 策略 | MATH-500 (`n=500`) | GSM8K (`n=1319`) | `eval_240` (`n=240`) | Code OOD (`n=542`, HE / MBPP+) |

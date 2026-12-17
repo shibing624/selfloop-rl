@@ -2,6 +2,10 @@
 
 所有评测均采用贪心解码（`temperature = 0.0`）与 `math_verify` 符号等价判分。
 
+<p align="center">
+  <img src="../assets/benchmark_selfloop.png" width="880" alt="SelfLoop-RL 评测结果直方图" />
+</p>
+
 ---
 
 ## 1. Ouro-1.4B 与 Ouro-2.6B 主实验（`max_new_tokens = 4096`）

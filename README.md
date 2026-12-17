@@ -66,6 +66,10 @@ Built-in tooling in `scripts/analyze_mechanisms.py` supports:
 
 ## Benchmarks
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/shibing624/selfloop-rl/main/docs/assets/benchmark_selfloop.png" width="880" alt="SelfLoop-RL Benchmark Results" />
+</p>
+
 ### 1. `Ouro-1.4B` & `Ouro-2.6B` (Greedy `temperature = 0.0`, `max_new_tokens = 4096`)
 
 | Model | Policy | MATH-500 (`n=500`) | GSM8K (`n=1319`) | `eval_240` (`n=240`) | Code OOD (`n=542`, HE / MBPP+) |
