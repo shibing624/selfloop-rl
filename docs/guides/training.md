@@ -86,13 +86,14 @@ python scripts/train_qwen4_selfloop.py \
   --ut_steps_student 3 \
   --ut_steps_teacher 5 \
   --distill_weight 0.05 \
-  --target_think_tokens 900 \
-  --len_ramp_tokens 3000 \
-  --len_alpha 0.20 \
-  --len_beta 0.25 \
-  --beta_kl 0.001 \
-  --lr 1e-5 \
+  --target_think_tokens 700 \
+  --len_ramp_tokens 2000 \
+  --len_alpha 0.35 \
+  --len_beta 0.35 \
+  --beta_kl 0.005 \
+  --lr 2e-5 \
   --gate_lr_mult 10.0 \
   --total_steps 40 \
-  --max_new_tokens 4096
+  --max_new_tokens 4096 \
+  --max_seq_len 6144
 ```
