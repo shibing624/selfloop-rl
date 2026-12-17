@@ -6,7 +6,10 @@
 [![GitHub stars](https://img.shields.io/github/stars/shibing624/selfloop-rl?style=social)](https://github.com/shibing624/selfloop-rl)
 [![License Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/shibing624/selfloop-rl/blob/main/LICENSE)
 [![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-3%20Models-yellow.svg)](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B)
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-red.svg)](selfloop-rl.pdf)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://github.com/shibing624/selfloop-rl)
+
+📄 **论文 PDF**：[**SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?**](selfloop-rl.pdf)（已提交 arXiv，待挂出）
 
 ---
 
@@ -73,7 +76,18 @@ print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True
 
 ## 引用
 
-暂空，论文即将上传至 GitHub 与 arXiv。
+如果 SelfLoop-RL 对你的研究有帮助，欢迎引用我们的论文（[PDF](selfloop-rl.pdf)，已提交 arXiv 待挂出）：
+
+> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?* GitHub. https://github.com/shibing624/selfloop-rl
+
+```bibtex
+@misc{xu2026selflooprl,
+  title  = {SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?},
+  author = {Xu, Ming and Sun, Yiding and Hu, Lingxiang and Shang, Linfang and Zheng, Ning and Xu, Wei},
+  year   = {2026},
+  url    = {https://github.com/shibing624/selfloop-rl}
+}
+```
 
 ## 许可证
 
