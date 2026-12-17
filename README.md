@@ -1,6 +1,6 @@
 <h1 align="center">SelfLoop-RL</h1>
 
-<p align="center"><b>SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?</b><br />Post-training framework &amp; diagnostic evaluation suite for looped language models (<code>Ouro-1.4B</code>, <code>Ouro-2.6B</code>, and <code>Qwen4-35B-A3B</code>) combining length-constrained RLVR and Depth-Cross Self-Distillation (DCSD).</p>
+<p align="center"><b>SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models</b><br />Post-training framework &amp; diagnostic evaluation suite for looped language models (<code>Ouro-1.4B</code>, <code>Ouro-2.6B</code>, and <code>Qwen4-35B-A3B</code>) combining length-constrained RLVR and Depth-Cross Self-Distillation (DCSD).</p>
 
 <h3 align="center">
   <a href="https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf">📄 Paper (PDF)</a>
@@ -207,7 +207,7 @@ python scripts/analyze_mechanisms.py \
 
 ## 🔥 News
 
-- **[2026/12/17]** Released the paper [**`SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?`**](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf) (`docs/selfloop-rl.pdf`, submitted to arXiv).
+- **[2026/12/17]** Released the paper [**`SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models`**](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf) (`docs/selfloop-rl.pdf`, submitted to arXiv).
 - **[2026/12/17]** Released all three trained models on Hugging Face with bilingual model cards: [`SelfLoop-Ouro-1.4B`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B), [`SelfLoop-Ouro-2.6B`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B), and [`SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B).
 - **[2026/12/16]** Completed full-cluster training & evaluation of `SelfLoop-Qwen4-35B-A3B` (`s040`), achieving **89.58%** on `eval_240 @ 4096` (`T=5`) and **78.33%** on AIME24/25 (`@8192`, `T=3`) with fewer tokens and higher completion rate.
 - **[2026/12/15]** Open-sourced the `selfloop-rl` codebase covering Ouro-1.4B/2.6B training, Qwen4 pure-recurrence RL, OOD code eval, and mechanistic probing.
@@ -229,11 +229,11 @@ python scripts/analyze_mechanisms.py \
 
 If you find SelfLoop-RL useful in your research, please cite our paper ([PDF](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf), arXiv preprint pending announcement):
 
-> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?* GitHub. https://github.com/shibing624/selfloop-rl
+> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models.* GitHub. https://github.com/shibing624/selfloop-rl
 
 ```bibtex
 @misc{xu2026selflooprl,
-  title  = {SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?},
+  title  = {SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models},
   author = {Xu, Ming and Sun, Yiding and Hu, Lingxiang and Shang, Linfang and Zheng, Ning and Xu, Wei},
   year   = {2026},
   url    = {https://github.com/shibing624/selfloop-rl}

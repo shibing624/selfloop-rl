@@ -9,7 +9,7 @@
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-red.svg)](selfloop-rl.pdf)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://github.com/shibing624/selfloop-rl)
 
-📄 **论文 PDF**：[**SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?**](selfloop-rl.pdf)（已提交 arXiv，待挂出）
+📄 **论文 PDF**：[**SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models**](selfloop-rl.pdf)（已提交 arXiv，待挂出）
 
 ---
 
@@ -86,11 +86,11 @@ print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True
 
 如果 SelfLoop-RL 对你的研究有帮助，欢迎引用我们的论文（[PDF](selfloop-rl.pdf)，已提交 arXiv 待挂出）：
 
-> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?* GitHub. https://github.com/shibing624/selfloop-rl
+> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models.* GitHub. https://github.com/shibing624/selfloop-rl
 
 ```bibtex
 @misc{xu2026selflooprl,
-  title  = {SelfLoop-RL: Where Do the Gains from Shorter Reasoning Come From?},
+  title  = {SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models},
   author = {Xu, Ming and Sun, Yiding and Hu, Lingxiang and Shang, Linfang and Zheng, Ning and Xu, Wei},
   year   = {2026},
   url    = {https://github.com/shibing624/selfloop-rl}
