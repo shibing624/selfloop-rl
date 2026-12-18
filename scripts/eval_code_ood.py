@@ -33,7 +33,7 @@ def extract_python_code(solution_str: str) -> str:
 
 
 def _set_limits():
-    mem_bytes = 4096 * 1024 * 1024
+    mem_bytes = 8192 * 1024 * 1024
     try:
         resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
     except (ValueError, OSError):

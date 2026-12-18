@@ -18,6 +18,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import random
 import shutil
 import sys
 import tempfile
@@ -29,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from selfloop_rl.rewards import check_math_main, clean_decoded_text, compute_think_stats
+from selfloop_rl.rewards import build_prompt_for_item, clean_decoded_text, compute_think_stats, verify_rollouts_batch
 
 
 def _mcnemar_exact(wins: int, losses: int) -> float:
@@ -41,19 +42,36 @@ def _mcnemar_exact(wins: int, losses: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
-def _parse_arms(spec: str) -> List[Tuple[str, int, float]]:
-    arms: List[Tuple[str, int, float]] = []
+def _bootstrap_ci(flags: List[bool], n_resamples: int = 1000, seed: int = 42) -> Tuple[float, float]:
+    n = len(flags)
+    if n == 0:
+        return 0.0, 0.0
+    rng = random.Random(seed)
+    vals = [100.0 if f else 0.0 for f in flags]
+    means = sorted(sum(vals[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_resamples))
+    lo = means[max(0, int(0.025 * n_resamples))]
+    hi = means[min(n_resamples - 1, int(0.975 * n_resamples))]
+    return round(lo, 2), round(hi, 2)
+
+
+def _parse_arms(spec: str) -> List[Tuple[str, int, float, str]]:
+    arms: List[Tuple[str, int, float, str]] = []
     for part in spec.split(","):
         part = part.strip()
         if not part:
             continue
         bits = part.split(":")
         if len(bits) == 2:
-            arms.append((bits[0], int(bits[1]), 0.0))
+            arms.append((bits[0], int(bits[1]), 0.0, "normal"))
         elif len(bits) == 3:
-            arms.append((bits[0], int(bits[1]), float(bits[2])))
+            arms.append((bits[0], int(bits[1]), float(bits[2]), "normal"))
+        elif len(bits) == 4:
+            mode = bits[3].strip().lower()
+            if mode not in ("normal", "control", "anchor_only"):
+                raise ValueError(f"Invalid arm mode {mode!r}; expected normal|control|anchor_only")
+            arms.append((bits[0], int(bits[1]), float(bits[2]), mode))
         else:
-            raise ValueError(f"Invalid arm spec {part!r}; expected name:passes[:cd_omega]")
+            raise ValueError(f"Invalid arm spec {part!r}; expected name:passes[:cd_omega[:mode]]")
     return arms
 
 
@@ -62,7 +80,7 @@ def _worker_fn(
     n_workers: int,
     gpu_group: Tuple[int, ...],
     items: List[Dict[str, Any]],
-    arms: List[Tuple[str, int, float]],
+    arms: List[Tuple[str, int, float, str]],
     args_dict: Dict[str, Any],
     shard_dir: str,
 ) -> None:
@@ -113,12 +131,10 @@ def _worker_fn(
     gen = BatchedLoopedQwen4MoeGenerator(actor, pad_token_id=pad_id, eos_token_ids=eos_ids)
 
     shard = items[worker_idx::n_workers]
+    task = str(args_dict["task"])
     prompt_ids: List[List[int]] = []
     for it in shard:
-        msg = (
-            "Solve the following math problem step by step, and put your final answer within \\boxed{}.\n\n"
-            + it["problem"]
-        )
+        msg = build_prompt_for_item(it, task=task)
         msgs = [{"role": "user", "content": msg}]
         kw: Dict[str, Any] = {"enable_thinking": True}
         if args_dict["reasoning_effort"]:
@@ -127,37 +143,42 @@ def _worker_fn(
         prompt_ids.append(tok.encode(p_txt, add_special_tokens=False))
 
     bsz = int(args_dict["batch_size"])
-    for arm_name, num_passes, cd_omega in arms:
+    n_samples = max(1, int(args_dict["n_samples"]))
+    for arm_name, num_passes, cd_omega, arm_mode in arms:
         t0 = time.perf_counter()
         records: List[Dict[str, Any]] = []
         for b0 in range(0, len(shard), bsz):
             sub_items = shard[b0 : b0 + bsz]
             sub_pids = prompt_ids[b0 : b0 + bsz]
-            samples = gen.generate_batch(
-                sub_pids,
-                num_passes=num_passes,
-                loop_cd_omega=cd_omega,
-                max_new_tokens=args_dict["max_new_tokens"],
-                temperature=args_dict["temperature"],
-                top_p=args_dict["top_p"],
-                seed=args_dict["seed"] + b0,
-            )
-            for it, smp in zip(sub_items, samples):
-                txt = clean_decoded_text(tok.decode(smp.token_ids, skip_special_tokens=False))
-                stats = compute_think_stats(smp.token_ids, txt, end_think_id)
-                ok, reason = check_math_main(txt, str(it["answer"]))
-                records.append(
-                    {
-                        "id": it.get("id", ""),
-                        "suite": it.get("suite", "default"),
-                        "difficulty": it.get("difficulty", ""),
-                        "correct": bool(ok),
-                        "grade_status": reason,
-                        "finish_reason": smp.finish_reason,
-                        **stats,
-                        "text_tail": txt[-500:],
-                    }
+            for rep_i in range(n_samples):
+                samples = gen.generate_batch(
+                    sub_pids,
+                    num_passes=num_passes,
+                    loop_cd_omega=cd_omega,
+                    control_t1=(arm_mode == "control"),
+                    anchor_only=(arm_mode == "anchor_only"),
+                    max_new_tokens=args_dict["max_new_tokens"],
+                    temperature=args_dict["temperature"],
+                    top_p=args_dict["top_p"],
+                    seed=args_dict["seed"] + b0 + rep_i * 10007,
                 )
+                decoded = [clean_decoded_text(tok.decode(smp.token_ids, skip_special_tokens=False)) for smp in samples]
+                graded = verify_rollouts_batch(list(zip(sub_items, decoded)), max_workers=8, task=task)
+                for it, smp, txt, (score, reason) in zip(sub_items, samples, decoded, graded):
+                    stats = compute_think_stats(smp.token_ids, txt, end_think_id)
+                    records.append(
+                        {
+                            "id": it.get("id", ""),
+                            "suite": it.get("suite", "default"),
+                            "difficulty": it.get("difficulty", ""),
+                            "sample_idx": rep_i,
+                            "correct": bool(score > 0.5),
+                            "grade_status": reason,
+                            "finish_reason": smp.finish_reason,
+                            **stats,
+                            "text_tail": txt[-500:],
+                        }
+                    )
             if worker_idx == 0:
                 print(
                     f"[eval:{arm_name}] worker 0 progress {min(b0 + bsz, len(shard))}/{len(shard)} "
@@ -191,6 +212,7 @@ def _summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "n": n,
         "acc": round(acc, 2),
+        "bootstrap_95_ci": list(_bootstrap_ci([bool(r["correct"]) for r in records])),
         "avg_total_toks": round(avg_tot, 1),
         "avg_think_toks": round(avg_th, 1),
         "end_think_rate": round(end_rate, 1),
@@ -205,6 +227,7 @@ def main() -> None:
     ap.add_argument("--ckpt", default="", help="Path or HF repo:file to alesha_v3 safetensors adapter")
     ap.add_argument("--eval_jsonl", required=True)
     ap.add_argument("--out_json", required=True)
+    ap.add_argument("--task", default="auto", choices=["auto", "math", "code"])
     ap.add_argument("--arms", default="t1:1:0.0,t3:3:0.0,t5:5:0.0")
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     ap.add_argument("--gpus_per_replica", type=int, default=2, choices=[1, 2])
@@ -212,6 +235,7 @@ def main() -> None:
     ap.add_argument("--ple_device", default="cpu")
     ap.add_argument("--experts_impl", default="grouped_mm", choices=["eager", "grouped_mm", "batched_mm"])
     ap.add_argument("--batch_size", type=int, default=8)
+    ap.add_argument("--n_samples", type=int, default=1)
     ap.add_argument("--max_new_tokens", type=int, default=4096)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top_p", type=float, default=1.0)
@@ -267,7 +291,7 @@ def main() -> None:
             "arms": {},
         }
         arm_records: Dict[str, List[Dict[str, Any]]] = {}
-        for arm_name, num_passes, cd_omega in arms:
+        for arm_name, num_passes, cd_omega, arm_mode in arms:
             # Interleave shard records back to original order
             by_rank = [
                 json.loads((shard_dir / f"{arm_name}_rank{r}.json").read_text(encoding="utf-8"))
@@ -283,6 +307,7 @@ def main() -> None:
             summary = _summarize(merged)
             summary["num_passes"] = num_passes
             summary["cd_omega"] = cd_omega
+            summary["mode"] = arm_mode
             summary["wall_s"] = round(max(x["wall_s"] for x in by_rank), 1)
             report["arms"][arm_name] = summary
     finally:
@@ -291,7 +316,7 @@ def main() -> None:
     if arms:
         ref_name = arms[0][0]
         ref_recs = arm_records[ref_name]
-        for arm_name, _, _ in arms[1:]:
+        for arm_name, _, _, _ in arms[1:]:
             recs = arm_records[arm_name]
             wins = sum(1 for a, b in zip(ref_recs, recs) if (not a["correct"]) and b["correct"])
             losses = sum(1 for a, b in zip(ref_recs, recs) if a["correct"] and (not b["correct"]))

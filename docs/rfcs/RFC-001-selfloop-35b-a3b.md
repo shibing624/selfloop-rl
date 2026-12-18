@@ -93,16 +93,17 @@
 1. **`selfloop_rl/qwen4_adapter/qwen4_moe_loop.py`**：
    - 新增 `LoRARouterWrapper`（复用 `loopedqwen-next/src/looped_qwen_next/model.py` 实现，包装 `layer.mlp.gate`）；
    - 在 `LoopedQwen4Moe.__init__` 中根据 `loop_cfg.lora_rank`、`loop_cfg.coda_lora_rank`、`loop_cfg.coda_lora_layers`、`loop_cfg.gate_lora_rank`、`loop_cfg.coda_gate_lora_rank` 自动挂载 `HorizonLoRALinear`（使用 `GDN_LORA_SITES`、`QSA_LORA_SITES`、`SHARED_MLP_LORA_SITES`）；**当所有 rank 为 0 时行为与旧版 100% 一致**；
-   - 在 `forward_from_anchor` 与 `BatchedLoopedQwen4MoeGenerator._step_forward` 中正确管理 `_set_core_lora_state(active, p_eff, r_eff)` 与 `_set_coda_lora_state(active)`，**特别注意在 `grad_checkpoint` 闭包内部重新绑定 `(p_eff, r_eff)`**，避免反向重算读到最后一个 pass 的脏上下文；
-   - 为 `forward_from_anchor` 增加 3 个关键开关（支持 SFT 与消融）：
+   - 在 `forward_from_anchor` 与 `BatchedLoopedQwen4MoeGenerator._step_forward` 中正确管理 `_set_core_lora_state(active, p_eff, r_eff)` 与 `_set_coda_lora_state(active)`，**特别注意在 `grad_checkpoint` 闭包内部重新绑定 `(p_eff, r_eff)` 与 Coda LoRA 状态**，避免反向重算读到最后一个 pass 的脏上下文；
+   - 为 `forward_from_anchor`、`forward` 与 `BatchedLoopedQwen4MoeGenerator`（`_step_forward` / `generate_batch`）同步增加关键开关（确保训练、前向与采样生成口径一致）：
      - `control_t1: bool = False`（单遍 `T=1` 但激活 Core `p=0, r=0` + Coda LoRA，用于无循环同参对照）；
-     - `anchor_only: bool = False`（零化跨步状态传递但保留全部 LoRA，用于测量 `state_gain = nll_anchor_only - nll_full`）；
-     - `force_carry: bool = False`（用于 Phase 1B 的 `anchor_dropout` 抗捷径正则）；
-   - 完善 `all_loop_named_parameters()`、`parameter_groups()`（支持独立 `lora_lr`、`gate_lr_mult`、`scale_lora_by_out_dim`、按层冻结/解冻 helper `set_lora_trainable(core: bool, coda: bool)`）以及 `save_alesha_v3_checkpoint` / `load_loop_checkpoint`（`strict=False` 选项支持 Phase 1→Phase 2 扩展 `L36..39` Coda LoRA 热加载，默认 `strict=True` 保证旧 `alesha_v3` 精确校验）；
+     - `anchor_only: bool = False`（在 `delta_rms_match=True` 时将 `workspace_entry` 返回纯 `anchor` 并关闭 `cross_pass_mixers`，剥离整个跨步桥接并保留多遍 LoRA，用于测量 `bridge_state_gain_t2 = nll_anchor_only_t2 - nll_t2`）；
+     - `force_carry: bool = False`（用于 Phase 1B 的 `anchor_dropout` 抗捷径正则，仅用于前向训练）；
+   - 完善 `all_loop_named_parameters()`、`parameter_groups()`（支持独立 `lora_lr`、`gate_lr_mult`、`scale_lora_by_out_dim`、对所有 gate/norm 参数强制 `weight_decay=0.0`、按层冻结/解冻 helper `set_lora_trainable(core: bool, coda: bool)`）；
+   - 补齐 `save_alesha_v3_checkpoint` 与 `infer_loop_config_from_ckpt` 对 `lora_moe_router` / `router_lora_rank` / `coda_router_lora_rank` 的序列化与形状推断；完善 `load_loop_checkpoint` 与 `from_checkpoint`（暴露 `strict: bool = True` 支持 Phase 1→Phase 2 扩展 `L36..39` Coda LoRA 热加载、显式 shape mismatch 校验、加载后重置每个 `HorizonLoRALinear._eval_b_is_zero = None` 缓存）；
    - 补齐 `export_alesha_v3_state_dict` / `convert_alesha_v3_state_dict` 对 Core/Coda/Router LoRA 键名（`core_steps.*.layer.*.lora_{a,b,pass_delta,rem_delta}`、`coda.*.lora_{a,b}`、`*.mlp.gate.lora_{a,b}`）的完整往返测试。
 2. **`tests/test_qwen4_adapter.py` + 静态检查**：
    - 保留现有 2 个 `alesha_v3 (lora_rank=0)` 单测确保零回归；
-   - 新增单测覆盖：(a) `lora_rank=16, coda_lora_rank=16, gate_lora_rank=8` 的 Step-0 与 `T=1` 比特等价性；(b) `grad_checkpoint=True` 下多 pass `(p_eff, r_eff)` 梯度正确路由；(c) `control_t1` 与 `anchor_only` 路径隔离性；(d) `alesha_v3` 格式导出/重载往返 `atol=1e-6`；
+   - 新增单测覆盖：(a) `lora_rank=16, coda_lora_rank=16, gate_lora_rank=8` 的 Step-0 与 `T=1` 比特等价性；(b) `grad_checkpoint=True` 下多 pass `(p_eff, r_eff)` 梯度正确路由；(c) `control_t1` 与 `anchor_only` 路径隔离性（含 `BatchedLoopedQwen4MoeGenerator._step_forward` 与 `forward` 数值一致性）；(d) `alesha_v3` 格式导出/重载往返 `atol=1e-6` 与 `coda_lora_layers=8->12` 热加载；
    - 每次改动后必须同时跑 `pytest -q` 与 `python ~/.agents/rules/check_ast.py .`。
 
 ---
@@ -143,7 +144,7 @@
   2. **可验证 Coding（~45%，`7k–11k` 条）**：从 `code_train_pool_10k.jsonl` 采样；
   3. **General / Tool Anchor（~5%，`1k` 条）**：保留少量通用指令与短回复轨迹，防止语言分布漂移。
 - **Rejection Sampling 紧致筛选策略**（避免把冗长废话蒸馏进新基座）：
-  - 用原生 `Qwen4-35B-A3B (T=1)` 在 `temperature=0.7, top_p=0.95, max_new_tokens=6144`（难题 `8192`）下每题采样 `k=4` 条（16×1-GPU 并行）；
+  - 用原生 `Qwen4-35B-A3B (T=1)` 在 `temperature=0.7, top_p=0.95, max_new_tokens=6144`（难题 `8192`）下每题采样 `k=4` 条（16×1-GPU 并行；优先使用 `vLLM` / 推理引擎批量采样，若环境未就绪则回退到 `BatchedLoopedQwen4MoeGenerator`）；
   - 仅保留 **Verifier 100% 通过（`math_verify=True` 或全部单测通过）且有完整 `</think>` 闭合（无截断）** 的轨迹；
   - 对有多条正确轨迹的题目，**优先挑选 `<think>` 长度最短的那条（Shortest-Correct Selection）**，天然给新基座注入“高质量且紧致”的先验；
   - 同时顺手将本次采样的每题通过率 `pass_rate` 与 `mean_think_tokens` 落盘，**直接复用产出 Phase 2 的 RL 难题过滤池（省去重复采样 1 小时）**！
@@ -155,7 +156,7 @@
 
 #### Step 1.3：Two-Stage Channel-First Multi-Depth SFT（新增 `scripts/sft_qwen4_loop.py`，~12–16 小时）
 
-完全吸收上游 `OPEN_CHANNEL_V4_GUIDE.md` 实证经验，采用 **两阶段通道优先 + 防捷径组合损失**：
+完全吸收上游 `OPEN_CHANNEL_V4_GUIDE.md` 实证经验，结合本仓 2-GPU pipeline（单条轨迹 + 梯度累积 + `gloo` DP `all_reduce`，避免跨文档未隔离的 packed 污染，并在冒烟阶段实测 `T=4` 显存与单步耗时以校准总耗时），采用 **两阶段通道优先 + 防捷径组合损失**：
 
 - **总训练损失**（`ChunkedHeadCEKLStop`，512-tok 分块计算 248k 词表防显存暴涨）：
   $$\mathcal{L}_{\text{SFT}} = \mathcal{L}_{\text{CE}}^{\text{sqrt}}(T) + \lambda_{\text{kl}} \, \mathrm{KL}_{\text{top128}}\!\big(p_{T=1}(s_0) \,\|\, p_T\big) + \lambda_{\text{stop}} \, \mathrm{KL}_{\text{Bern}}\!\big(p_{\text{stop}}^{(s_0)} \,\|\, p_{\text{stop}}^{(T)}\big) + \lambda_{\text{prog}} \, \mathcal{L}_{\text{prog}}(T)$$
@@ -169,8 +170,8 @@
 
 | SFT 子阶段 | 步数 | 可训模块 | 循环深度采样 | 关键超参 | 验收 Gate（不通过立即停机诊断） |
 | :--- | :---: | :--- | :---: | :--- | :--- |
-| **Stage 1A：Channel-First 通道热身** | `1–150` | **仅 `workspace_entry` + `cross_pass_mixers`**（Core/Coda/Router LoRA 100% 冻结在 `0`） | 随机采样 `T ∈ {2, 3, 4}`（比例 `0.2 / 0.5 / 0.3`） | `lr = 2.5e-4`, `gate_lr_mult = 12.0` (`g_state` peak `3e-3`), `delta_rms_match = True`, `warmup = 20`, `wd = 0.01` | Step 150：`mean|tanh(g_state)| >= 0.15`；Held-out NLL 满足 `nll_t4 <= nll_t3 < nll_t2 < nll_base_t1`，且 `nll_base_t1 - nll_t3 >= 0.015` nats |
-| **Stage 1B：Anti-Shortcut 联合精炼** | `151–450` | 解冻 **Core `L12..27` LoRA (`r=16`) + Router LoRA (`r=8`) + Early Coda `L28..35` (`r=16`)**；**`L36..39` 保持冻结** | 随机采样 `T ∈ {2, 3, 4}`（比例 `0.2 / 0.5 / 0.3`） | `bridge_lr = 1.5e-4`, `lora_lr = 3e-5`（`phase_b_lora_warmup = 15`），**`anchor_dropout = 0.25`**，`lam_kl = 0.15`, `prog_w_d1 = 0.25` | Step 450：`state_gain = nll_anchor_only_t2 - nll_t3 >= +0.015` nats（证明增益来自跨步状态而非 LoRA 捷径）；端到端评测 `eval_240` 与 `HE+/MBPP+/LCB` 上 `T=3` 严格超越原生 `T=1`（目标 `Math >= +1.5 pp`、`Code >= +2.0 pp`）且 `T=4` 不崩塌 |
+| **Stage 1A：Channel-First 通道热身** | `1–150` | **仅 `workspace_entry` + `cross_pass_mixers`**（Core/Coda/Router LoRA 100% 冻结在 `0`） | 随机采样 `T ∈ {2, 3, 4}`（比例 `0.2 / 0.5 / 0.3`） | `lr = 2.5e-4`, `gate_lr_mult = 12.0` (`g_state` peak `3e-3`), `delta_rms_match = True`, `warmup = 20`, `wd = 0.01`（gate/norm 强制 `0.0`） | Step 150：`mean|tanh(g_state)| >= 0.15`；Held-out NLL 满足 `nll_t4 <= nll_t3 < nll_t2 < nll_base_t1`，且 `nll_base_t1 - nll_t3 >= 0.015` nats |
+| **Stage 1B：Anti-Shortcut 联合精炼** | `151–450` | 解冻 **Core `L12..27` LoRA (`r=16`) + Router LoRA (`r=8`) + Early Coda `L28..35` (`r=16`)**；**`L36..39` 保持冻结** | 随机采样 `T ∈ {2, 3, 4}`（比例 `0.2 / 0.5 / 0.3`） | `bridge_lr = 1.5e-4`, `lora_lr = 3e-5`（`phase_b_lora_warmup = 15`），**`anchor_dropout = 0.25`**，`lam_kl = 0.15`, `prog_w_d1 = 0.25` | Step 450：同深度 `state_gain_t2 = nll_anchor_only_t2 - nll_t2 >= +0.015` nats（并同步监测 `state_gain_t3` 与 `nll_control_t1 - nll_t3`）；端到端评测 `eval_240` 与 `HE+/MBPP+/LCB` 上 `T=3` 严格超越原生 `T=1`（目标 `Math >= +1.5 pp`、`Code >= +2.0 pp`）且 `T=4` 不崩塌 |
 
 > **备用加速说明**：若 Stage 1A 在 Step 75 检测到 `loop_gain_t2 < 0.008` nats（早停门控），检查 `delta_rms_match` 梯度范数与 `gate_lr_mult`（可升至 `15.0`）；确认无代码 bug 后再续跑。
 
@@ -181,8 +182,8 @@
 #### Step 2.1：RL 训练器与奖励模块的 5 项必改基础设施
 
 1. **修复 `kl_ref` 真实参考锚点（`scripts/train_qwen4_selfloop.py`）**：
-   - 新增 `--ref_ckpt`（默认指向 Phase 1 产出的 `ckpt_sft_35b.safetensors`）。将参考 adapter 权重常驻 CPU 内存（仅 `~360 MB`，零 GPU 显存占用）。
-   - 在 Step 3 `prepared` 阶段，先临时切换参考权重前向 1 遍算出真实 `ref_logp`（或仅缓存与 `old_logp` 同 `anchor_h` 的 `ref_logp`），切回当前策略权重后进入反向传播；
+   - 新增 `--ref_ckpt`（Stage 2A 默认指向 Phase 1 的 `ckpt_sft_35b.safetensors`；Stage 2B 必须显式传入 Stage 2A 最优 ckpt）。将参考 adapter 权重常驻 CPU 内存（仅 `~360 MB`，零 GPU 显存占用）。
+   - 在 Step 3 `prepared` 阶段，先备份当前策略权重再临时加载 `ref_ckpt`（**对于 `ref_ckpt` 中缺失的新扩展层如 `L36..39` Coda LoRA，必须显式置 `lora_b = 0` 并清空 `_eval_b_is_zero` 缓存**）前向 1 遍算出真实 `ref_logp`，随即完整恢复当前策略权重进入反向传播；
    - 支持 `--ppo_epochs 2`（对每步 rollout 拆 2 个 mini-batch 或做 2 轮更新），让 `eps_low=0.2, eps_high=0.28` 的不对称 Clip-Higher 真正生效。
 2. **Math + Coding 双域 Verifier（`selfloop_rl/rewards.py`）**：
    - 新增统一入口 `verify_rollout(item, response_text)`：
@@ -209,8 +210,8 @@
 
 | RL 阶段 | 步数 & 有效 Batch | 长度与奖励配置 | 深度与 DCSD | 超参 | 目标 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stage 2A：Accuracy & Depth Push** | `80 steps` × `8 prompts/step`（4×2-GPU，每副本 `prompts_per_replica=2`）× `group_size=6` = `48 rollouts/step`（共 640 难题） | **`--no_short` 轻长度模式**（仅保留 `unclosed_correct_reward=0.25` 治截断，不强压长度）；`max_new_tokens=6144`, `max_seq_len=8192` | `T_s = 3`（可按 20% 混采样 `T_s = 4`），**`distill_weight = 0.0`** | `lr = 3e-5`, `lora_lr = 4e-5`, `gate_lr_mult = 5.0`, `beta_kl = 0.003`（锚定 Phase 1 SFT）, `ppo_epochs = 2` | 把 Math（AIME / MATH-500）与 Coding（LCB / HE+ / MBPP+）准确率推到新高，验证 `T=4 >= T=3` |
-| **Stage 2B：SelfLoop 紧致化 + 条件 DCSD** | 从 Stage 2A 最优 ckpt 续训 `80–100 steps` × `8 prompts/step` × `group_size=6`（共 640–800 难题） | **启用分域 Short-GRPO**（常规 `target=350, ramp=1200`；难题 `target=850, ramp=2400`）；`max_new_tokens=4096`（25% 难题保留 `6144`） | `T_s = 3`，若 Stage 2A 满足 `T=4 > T=3` 则开 **`T_t = 4 → T_s = 3` 条件 DCSD (`0.04`)**，否则保持 `0.0` | `lr = 2e-5`, `lora_lr = 3e-5`, `beta_kl = 0.005`（锚定 Stage 2A ckpt）, `ppo_epochs = 2` | 在守住甚至微升 Stage 2A 8K 准确率的前提下，把 Math+Code `<think>` 压降 **`-20% ~ -35%`** |
+| **Stage 2A：Accuracy & Depth Push** | `80 steps` × `8 prompts/step`（4×2-GPU，每副本 `prompts_per_replica=2`）× `group_size=6` = `48 rollouts/step`（共 640 难题） | **`--no_short` 轻长度模式**（仅保留 `unclosed_correct_reward=0.25` 治截断，不强压长度）；`max_new_tokens=6144`, `max_seq_len=8192` | `T_s = 3`（可按 **prompt 组粒度** 20% 混采样 `T_s = 4`，组内不混深度，并在 `prepared` 中逐条记录 `num_passes`），**`distill_weight = 0.0`** | `lr = 3e-5`, `lora_lr = 4e-5`, `gate_lr_mult = 5.0`, `beta_kl = 0.003`（锚定 Phase 1 SFT）, `ppo_epochs = 2` | 把 Math（AIME / MATH-500）与 Coding（LCB / HE+ / MBPP+）准确率推到新高，验证 `T=4 >= T=3` |
+| **Stage 2B：SelfLoop 紧致化 + 条件 DCSD** | 从 Stage 2A 最优 ckpt 续训 `80–100 steps` × `8 prompts/step` × `group_size=6`（共 640–800 难题） | **启用分域 Short-GRPO**（常规 `target=350, ramp=1200`；难题 `target=850, ramp=2400`）；`max_new_tokens=4096`（25% 难题保留 `6144`） | `T_s = 3`，若 Stage 2A 满足 `T=4 > T=3` 则开 **`T_t = 4 → T_s = 3` 条件 DCSD (`0.04`)**，否则保持 `0.0` | `lr = 2e-5`, `lora_lr = 3e-5`, `beta_kl = 0.005`（`--ref_ckpt` 显式锚定 Stage 2A ckpt）, `ppo_epochs = 2` | 在守住甚至微升 Stage 2A 8K 准确率的前提下，把 Math+Code `<think>` 压降 **`-20% ~ -35%`** |
 
 #### Step 2.3：必做对照实验（科学回答「Loop vs No-Loop」与「SFT+RL vs 纯 RL」）
 
@@ -219,7 +220,7 @@
 | 对照臂 | 起点与配置 | 机器分配 | 验证的独立科学问题 |
 | :--- | :--- | :---: | :--- |
 | **Arm-1：Stock `T=1`**（Phase 0 已有） | 原生 `Qwen4-35B-A3B` 无修改 | 已有 | 无任何适配器的零基线 |
-| **Arm-2：`Control-NoLoop` (`T=1` + 同参 LoRA Short-GRPO)** | 原生 `Qwen4-35B-A3B` 挂完全相同位置与秩的 `L12..39` LoRA（`control_t1=True`，无 `workspace_entry/mixers`），经同等数据 SFT-T1 + 同等步数 Short-GRPO | `gpu4`（4×1-GPU 或 2×2-GPU，`T=1` 比 `T=3` 快 `~2.5×`） | 回答“不走循环架构，直接在原生 35B MoE 上用同参 LoRA 跑 SFT+Short-GRPO 能到多少？”——直接量化 SelfLoop 架构净红利 |
+| **Arm-2：`Control-NoLoop` (`T=1` + 同参 LoRA Short-GRPO)** | 原生 `Qwen4-35B-A3B` 挂完全相同位置与秩的 LoRA（`control_t1=True`，无 `workspace_entry/mixers`；与主线严格对称：**SFT-T1 仅训 `L12..35`，RL 再解冻 `L36..39`**），经同等数据 SFT-T1 + 同等步数 Short-GRPO | `gpu4`（4×1-GPU 或 2×2-GPU，`T=1` 比 `T=3` 快 `~2.5×`） | 回答“不走循环架构，直接在原生 35B MoE 上用同参 LoRA 跑 SFT+Short-GRPO 能到多少？”——直接量化 SelfLoop 架构净红利 |
 | **Arm-3：`Control-PureRL`（无新 SFT / 极短热身直接 RL）** | 在 `alesha_v3`（或 50 步极短纯门控热身）上挂相同 `L12..39` LoRA，**跳过 Phase 1 强 SFT**，直接跑同等步数 Math+Code Short-GRPO（关闭负向 `T=5` DCSD） | `gpu4s`（2×2-GPU） | 回答“重训强 Loop SFT 基座再 RL” vs “弱基座/极短热身纯 RL” 在 Math+Code 精度、压缩率与 8K 泛化上的差距 |
 | **Arm-4：`SelfLoop-35B-A3B @ control_t1`（纯推理消融，0 训练成本）** | 加载最终 `SelfLoop-35B-A3B` 权重，但推理时强制 `control_t1=True` 关断跨步通道 | Phase 3 顺手测 | 同权重剥离 LoRA 静态贡献，验证多步隐式循环的纯因果增益 |
 
@@ -272,9 +273,9 @@
 
 ### 5.2 分支止损策略（Stop-Loss）
 1. **SFT 阶段止损（Step 150 / Step 300）**：
-   - 若 Step 150 门控已充分打开（`>= 0.15`）但 Step 300 解冻 LoRA 后 `state_gain = nll_anchor_only_t2 - nll_t3` 跌破 `+0.010` nats（发生 LoRA 捷径），立刻回退到 Step 150 权重，调低 `lora_lr`（`3e-5 → 1.5e-5`）、提高 `anchor_dropout`（`0.25 → 0.40`）并维持 `L36..39` 冻结重跑 Stage 1B。
+   - 若 Step 150 门控已充分打开（`>= 0.15`）但 Step 300 解冻 LoRA 后同深度 `state_gain_t2 = nll_anchor_only_t2 - nll_t2` 跌破 `+0.010` nats（发生 LoRA 捷径），立刻回退到 Step 150 权重，调低 `lora_lr`（`3e-5 → 1.5e-5`）、提高 `anchor_dropout`（`0.25 → 0.40`）并维持 `L36..39` 冻结重跑 Stage 1B。
 2. **RL 阶段止损（Stage 2B Step 40）**：
-   - 若压缩过于激进导致 `aime_60 @ 8K` 或 `LCB @ 8K` 相对 Stage 2A 跌超 `2.5 pp`：调高难题档 `target_think_tokens`（`850 → 1200`）与 `beta_kl`（`0.005 → 0.01`）；
+   - 若压缩过于激进导致 `aime_60 @ 8K` / `LCB @ 8K` / `HE+` / `MBPP+` 相对 Stage 2A 跌超 `2.5 pp`：调高对应难度档 `target_think_tokens`（如难题 `850 → 1200`、常规 `350 → 500`）与 `beta_kl`（`0.005 → 0.01`）；
    - 若压缩仍不足（`< 10%`）：确认 `L36..39` Coda Attention LoRA 确实在 `opt.param_groups` 且 `grad_norm > 0`，将 `coda_lora` 学习率适当上调至 `6e-5`，并将常规档 `target_think_tokens` 下调至 `300`。
 3. **最终科学分支诚实落盘**：
    - 若 `SelfLoop-35B-A3B` 在 Math+Code 精度与长度 Pareto 前沿上显著压过 `Control-NoLoop` 与 `Control-PureRL` → 正式发布 `SelfLoop-35B-A3B`；
@@ -290,7 +291,8 @@
    - 审查修复通过后，在本地运行 `pytest -q` 与 `python ~/.agents/rules/check_ast.py .`，再在 `gpu4` 单机跑通 **2 步端到端冒烟（含 checkpoint 保存、重载与数值等价校验）**，全部绿灯后才允许提交正式实验或长训任务。
 2. **脚本与文件同步规范**：
    - 新写 `.sh` 启动脚本必须以 `#!/usr/bin/env bash` + `set -euo pipefail` 开头，并通过 `bash -n <script.sh>` 语法检查。
-   - 向集群同步代码走 `scp` 经 `devcloud` 落 Ceph `/apdcephfs_qy3/share_7435715/flemingxu/nlp/selfloop-rl/`，禁止在单条 SSH 命令中内联大段 base64 decode。
+   - **代码同步走 Git**：Mac 本地提交并 `git push` 后，在 `devcloud` 上对 Ceph 目录 `/apdcephfs_qy3/share_7435715/flemingxu/nlp/selfloop-rl/` 执行 `git pull` 同步到三台 GPU 机；不要走手写 `scp` 或内联大段 base64 decode。
+   - **数据下载与环境复用**：数据集等大文件直接在 `devcloud` 或 GPU 机器上从外网下载落盘到 Ceph / 本地缓存；三台 GPU 机统一复用已装好的 `/root/envs/qwen4_loop/bin/python`（`transformers==5.26.0`、`fla-core==0.6.1`、`math-verify`），**严禁升级 `transformers` 或强装高版本 `vllm`**（高版本存在已知兼容 bug）。
    - 严禁触碰任何占卡守护进程，严禁修改 `loop_reasoning_exp/paper/` 现有 TeX，未经用户明确要求不执行 `git push`。
 3. **长任务进度汇报规范（简体中文）**：
    - 每次汇报阶段进度或轮询结果时，**必须同时包含**：
