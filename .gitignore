@@ -225,3 +225,5 @@ __marimo__/
 # MkDocs & macOS
 site/
 .DS_Store
+
+tmp/
