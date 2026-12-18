@@ -3,7 +3,7 @@
 <p align="center"><b>SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models</b><br />面向循环语言模型（<code>Ouro-1.4B</code>、<code>Ouro-2.6B</code> 与 <code>Qwen4-35B-A3B</code>）的后训练框架与严谨评测分析套件，融合非饱和长度约束 RLVR 与跨深度自蒸馏（DCSD）。</p>
 
 <h3 align="center">
-  <a href="https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf">📄 论文 PDF</a>
+  <a href="https://arxiv.org/abs/2612.28220">📄 论文 (arXiv)</a>
   &nbsp;·&nbsp;
   <a href="https://shibing624.github.io/selfloop-rl">📖 使用文档</a>
   &nbsp;·&nbsp;
@@ -18,6 +18,7 @@
   <a href="https://github.com/shibing624/selfloop-rl"><img src="https://img.shields.io/github/stars/shibing624/selfloop-rl?style=social" alt="GitHub stars" /></a>
   <a href="https://github.com/shibing624/selfloop-rl/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License Apache 2.0" /></a>
   <a href="https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-3%20Models-yellow.svg" alt="Hugging Face Models" /></a>
+  <a href="https://arxiv.org/abs/2612.28220"><img src="https://img.shields.io/badge/arXiv-2612.28220-b31b1b.svg" alt="arXiv 2612.28220" /></a>
   <a href="https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf"><img src="https://img.shields.io/badge/Paper-PDF-red.svg" alt="Paper PDF" /></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+" /></a>
 </p>
@@ -200,14 +201,15 @@ python scripts/analyze_mechanisms.py \
 
 ## 文档导航
 
-- **论文原文（PDF）**：[**`docs/selfloop-rl.pdf`**](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf)（[在线阅读](https://shibing624.github.io/selfloop-rl/selfloop-rl.pdf)，已提交 arXiv，待挂出）
+- **论文原文**：[**SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models**](https://arxiv.org/abs/2612.28220)（[arXiv:2612.28220](https://arxiv.org/abs/2612.28220) · [arXiv PDF](https://arxiv.org/pdf/2612.28220) · [`docs/selfloop-rl.pdf`](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf) · [在线阅读](https://shibing624.github.io/selfloop-rl/selfloop-rl.pdf)）
 - **完整文档主页**：**https://shibing624.github.io/selfloop-rl**
 
 ---
 
 ## 🔥 最新动态
 
-- **[2026/12/17]** 发布技术论文 [**`SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models`**](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf)（`docs/selfloop-rl.pdf`，已提交 arXiv 待挂出）。
+- **[2026/12/18]** 论文正式上线 arXiv：[**arXiv:2612.28220**](https://arxiv.org/abs/2612.28220)（[PDF](https://arxiv.org/pdf/2612.28220)）。
+- **[2026/12/17]** 发布技术论文 [**`SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models`**](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf)（`docs/selfloop-rl.pdf`）。
 - **[2026/12/17]** 在 Hugging Face 正式发布三套开源权重与双语文档：[`SelfLoop-Ouro-1.4B`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B)、[`SelfLoop-Ouro-2.6B`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B) 与 [`SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B)。
 - **[2026/12/16]** 完成 `SelfLoop-Qwen4-35B-A3B`（`s040`）全集群训练与成对深度评测：`eval_240 @ 4096` 在 `T=5` 取得 **89.58%**，`aime_60 @ 8192` 在 `T=3` 取得 **78.33%** 且耗时更短、完结率更高。
 - **[2026/12/15]** 正式开源 `selfloop-rl` 训练、评测与机理分析代码库。
@@ -227,16 +229,19 @@ python scripts/analyze_mechanisms.py \
 
 ## 引用
 
-如果 SelfLoop-RL 对你的研究有帮助，欢迎引用我们的论文（[PDF](https://github.com/shibing624/selfloop-rl/blob/main/docs/selfloop-rl.pdf)，已提交 arXiv 待挂出）：
+如果 SelfLoop-RL 对你的研究有帮助，欢迎引用我们的论文（[arXiv:2612.28220](https://arxiv.org/abs/2612.28220)）：
 
-> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models.* GitHub. https://github.com/shibing624/selfloop-rl
+> Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., & Xu, W. (2026). *SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models.* arXiv preprint arXiv:2612.28220. https://arxiv.org/abs/2612.28220
 
 ```bibtex
 @misc{xu2026selflooprl,
-  title  = {SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models},
-  author = {Xu, Ming and Sun, Yiding and Hu, Lingxiang and Shang, Linfang and Zheng, Ning and Xu, Wei},
-  year   = {2026},
-  url    = {https://github.com/shibing624/selfloop-rl}
+  title         = {SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models},
+  author        = {Xu, Ming and Sun, Yiding and Hu, Lingxiang and Shang, Linfang and Zheng, Ning and Xu, Wei},
+  year          = {2026},
+  eprint        = {2612.28220},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CL},
+  url           = {https://arxiv.org/abs/2612.28220}
 }
 ```
 
