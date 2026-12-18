@@ -235,6 +235,9 @@ def _worker_pytorch(
         ([i for i, it in enumerate(shard) if not _is_hard_item(it)], int(args_dict["max_new_tokens"])),
         ([i for i, it in enumerate(shard) if _is_hard_item(it)], int(args_dict["hard_max_new_tokens"])),
     ):
+        if not bucket_idxs:
+            continue
+        t_b = time.perf_counter()
         for b0 in range(0, len(bucket_idxs), bsz):
             sub_idxs = bucket_idxs[b0 : b0 + bsz]
             sub_pids = [prompt_ids_list[i] for i in sub_idxs for _ in range(k_samples)]
@@ -252,6 +255,13 @@ def _worker_pytorch(
                 for smp in cands:
                     txt = clean_decoded_text(tok.decode(smp.token_ids, skip_special_tokens=False))
                     raw_outputs[idx_i].append((list(smp.token_ids), smp.finish_reason, txt))
+            done = b0 + len(sub_idxs)
+            if worker_idx == 0 or done == len(bucket_idxs):
+                print(
+                    f"[build] worker {worker_idx} max_tok={max_tok} progress {done}/{len(bucket_idxs)} "
+                    f"elapsed={time.perf_counter() - t_b:.1f}s",
+                    flush=True,
+                )
             gc.collect()
             torch.cuda.empty_cache()
 
