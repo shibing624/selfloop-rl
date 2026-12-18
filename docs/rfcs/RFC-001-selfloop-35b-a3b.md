@@ -1,8 +1,8 @@
-# RFC-001：`SelfLoop-35B-A3B` 技术重构与 SOTA 训练实验方案
+# RFC-001：`SelfLoop-Qwen4-35B-A3B` v2 技术重构与 SOTA 训练实验方案
 
 - **状态**：Approved for Execution（交付实验 Agent 在 16×H20 GPU 集群落地执行）
-- **目标模型**：`shibing624/SelfLoop-35B-A3B`（**新建独立 HF 仓库与本地运行目录**）
-- **向后兼容约束**：Hugging Face 现有 [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) 权重原样保留；本仓库代码改动必须 **100% 向后兼容** 旧版 `alesha_v3`（`lora_rank=0, coda_lora_rank=0`）检查点的加载、推理、评测与导出。
+- **目标模型**：[`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B)（**达标后替换覆盖原仓 `main` 分支，并在 HF 打 `v0.1.0-paper` tag 保留原 12.8M 论文权重快照**；新实验运行目录落盘 `runs/selfloop_35b_a3b/` 与 `results/selfloop_35b_a3b/`）
+- **兼容性约束**：GitHub 历史由 `v0.1.0` tag 保留；代码保留对 `alesha_v3`（`lora_rank=0`）格式的统一加载/导出以支持 Phase 0 基线与 Phase 2 `Control-PureRL` 对照及上游互通。
 - **核心目标**：在 `Qwen/Qwen4-35B-A3B`（40 层混合 GatedDeltaNet + QSA + 256-expert MoE + PLE）上，重构 Loop 适配器并重训强 Loop SFT 基座 + Math/Coding 双域两阶段 SelfLoop-RL，实现：
   1. **Math 与 Coding 双域显著超越原生 `Qwen4-35B-A3B (T=1)` 与同参数 `T=1` LoRA 基线**；
   2. **显式 `<think>` 长度有效压缩 `-20% ~ -35%`**（4K 与 8K 预算均生效，且 `</think>` 完结率抬升）；
@@ -204,7 +204,7 @@
      - 仅在 **Phase 2A 结束后实测确认 `T=4` 严格优于 `T=3`** 才于 Stage 2B 开启；
      - 对每条候选样本增加门控：仅当该样本本身正确 **且** 教师在响应上的平均 log-prob 高于学生（`mean_logp_t > mean_logp_s`）时才加入 `distill_weight * dcsd_kl`。
 
-#### Step 2.2：主实验两阶段课程 SelfLoop-RL（`SelfLoop-35B-A3B`）
+#### Step 2.2：主实验两阶段课程 SelfLoop-RL（`SelfLoop-Qwen4-35B-A3B` v2）
 
 > **RL 阶段 Coda 收束放开**：从 Phase 1 的 `ckpt_sft_35b.safetensors` 加载权重后，将 `coda_lora_layers` 从 `8` 扩展到 **`12`（`L28..39` 全段 Coda）**，新放开的 `L36..39` 挂 `B=0` 零初始化 Attention/GDN LoRA（`rank=16`），确保 Step 0 与 SFT 基座 100% 数值等价，同时赋予模型在 RL 中直接优化 `</think>` 提前收束的能力。
 
@@ -222,7 +222,7 @@
 | **Arm-1：Stock `T=1`**（Phase 0 已有） | 原生 `Qwen4-35B-A3B` 无修改 | 已有 | 无任何适配器的零基线 |
 | **Arm-2：`Control-NoLoop` (`T=1` + 同参 LoRA Short-GRPO)** | 原生 `Qwen4-35B-A3B` 挂完全相同位置与秩的 LoRA（`control_t1=True`，无 `workspace_entry/mixers`；与主线严格对称：**SFT-T1 仅训 `L12..35`，RL 再解冻 `L36..39`**），经同等数据 SFT-T1 + 同等步数 Short-GRPO | `gpu4`（4×1-GPU 或 2×2-GPU，`T=1` 比 `T=3` 快 `~2.5×`） | 回答“不走循环架构，直接在原生 35B MoE 上用同参 LoRA 跑 SFT+Short-GRPO 能到多少？”——直接量化 SelfLoop 架构净红利 |
 | **Arm-3：`Control-PureRL`（无新 SFT / 极短热身直接 RL）** | 在 `alesha_v3`（或 50 步极短纯门控热身）上挂相同 `L12..39` LoRA，**跳过 Phase 1 强 SFT**，直接跑同等步数 Math+Code Short-GRPO（关闭负向 `T=5` DCSD） | `gpu4s`（2×2-GPU） | 回答“重训强 Loop SFT 基座再 RL” vs “弱基座/极短热身纯 RL” 在 Math+Code 精度、压缩率与 8K 泛化上的差距 |
-| **Arm-4：`SelfLoop-35B-A3B @ control_t1`（纯推理消融，0 训练成本）** | 加载最终 `SelfLoop-35B-A3B` 权重，但推理时强制 `control_t1=True` 关断跨步通道 | Phase 3 顺手测 | 同权重剥离 LoRA 静态贡献，验证多步隐式循环的纯因果增益 |
+| **Arm-4：`SelfLoop-Qwen4-35B-A3B v2 @ control_t1`（纯推理消融，0 训练成本）** | 加载最终 `SelfLoop-Qwen4-35B-A3B` v2 权重，但推理时强制 `control_t1=True` 关断跨步通道 | Phase 3 顺手测 | 同权重剥离 LoRA 静态贡献，验证多步隐式循环的纯因果增益 |
 
 ---
 
@@ -239,11 +239,11 @@
    - `HumanEval+ @ 4096`（`n=164`）
    - `MBPP+ @ 4096`（`n=378`）
    - `LiveCodeBench v5/v6 @ 8192`（`n=150~300`）
-3. **因果深度扫描**：对 `SelfLoop-35B-A3B` 跑 `T = 1, 2, 3, 4, 5` 完整深度曲线，同时输出配对 **McNemar exact p-value** 与 **1000-resample Bootstrap 95% CI**。
+3. **因果深度扫描**：对 `SelfLoop-Qwen4-35B-A3B` v2 跑 `T = 1, 2, 3, 4, 5` 完整深度曲线，同时输出配对 **McNemar exact p-value** 与 **1000-resample Bootstrap 95% CI**。
 
 #### Step 3.2：SOTA 验收标准（Go / No-Go 发布门禁）
 
-| 指标 | 原生 `T=1` / 旧 `s040` 参考 | **`SelfLoop-35B-A3B` 发布门槛（`T=3/4`）** |
+| 指标 | 原生 `T=1` / 旧 `s040` 参考 | **`SelfLoop-Qwen4-35B-A3B` v2 发布门槛（`T=3/4`）** |
 | :--- | :---: | :--- |
 | `eval_240 @ 4K` Acc | `88.33%` / `89.17%` | **`>= 91.5%`**（较原生 `T=1` 提升 `>= +3.0 pp`，且严格高于 `Control-NoLoop`） |
 | `eval_240 @ 4K` `avg_think` | `840.4` / `793.1` | **`<= 620` tokens**（压缩 **`>= 22%`**，`</think>` 完结率 `>= 93%`） |
@@ -252,8 +252,8 @@
 | 因果深度与防作弊检验 | 旧版 `Δ(T=3 - T=1) = +0.00 pp` | **`T=3/4` 严格超越自身 `control_t1`（同权重关通道）与 `Control-NoLoop`**，McNemar `p < 0.05`（全池汇总） |
 
 #### Step 3.3：仓库更新与 HF 发布（达标后执行）
-- 保留 [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) 原样不动；
-- 将新权重与 `config/meta.json` 及完整双语 Model Card（YAML 头部显式声明 `base_model: Qwen/Qwen4-35B-A3B`）上传至新建仓库 **`shibing624/SelfLoop-35B-A3B`**；
+- 先在 [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) 打 `v0.1.0-paper` tag 保留旧版 `12.8M` 论文权重；
+- 确认新权重达标后，将新权重与 `config/meta.json` 及完整双语 Model Card（YAML 头部显式声明 `base_model: Qwen/Qwen4-35B-A3B`，注明 `v0.1.0-paper` 对应论文 12.8M 版）替换发布到 **`shibing624/SelfLoop-Qwen4-35B-A3B`** `main`；
 - 更新 `selfloop-rl` 仓库的 `README.md`、`README_zh.md`、`docs/guides/benchmarks.md`、`docs/guides/training.md`、`docs/models.md` 与 `CHANGELOG.md`（**不改动 `paper/` TeX**）。
 
 ---
@@ -278,7 +278,7 @@
    - 若压缩过于激进导致 `aime_60 @ 8K` / `LCB @ 8K` / `HE+` / `MBPP+` 相对 Stage 2A 跌超 `2.5 pp`：调高对应难度档 `target_think_tokens`（如难题 `850 → 1200`、常规 `350 → 500`）与 `beta_kl`（`0.005 → 0.01`）；
    - 若压缩仍不足（`< 10%`）：确认 `L36..39` Coda Attention LoRA 确实在 `opt.param_groups` 且 `grad_norm > 0`，将 `coda_lora` 学习率适当上调至 `6e-5`，并将常规档 `target_think_tokens` 下调至 `300`。
 3. **最终科学分支诚实落盘**：
-   - 若 `SelfLoop-35B-A3B` 在 Math+Code 精度与长度 Pareto 前沿上显著压过 `Control-NoLoop` 与 `Control-PureRL` → 正式发布 `SelfLoop-35B-A3B`；
+   - 若 `SelfLoop-Qwen4-35B-A3B` v2 在 Math+Code 精度与长度 Pareto 前沿上显著压过 `Control-NoLoop` 与 `Control-PureRL` → 正式替换发布到 `shibing624/SelfLoop-Qwen4-35B-A3B`；
    - 若 `Control-NoLoop` 在压缩率或某一子域打平 → 如实记录分域收益边界（例如高难算法/竞赛推理 vs 常规题），保留全部四臂原始日志以供消融分析。
 
 ---
