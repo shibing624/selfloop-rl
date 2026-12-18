@@ -132,6 +132,183 @@ def test_verify_rollout_code_modes():
     )
     assert verify_rollout(he_item, scrape_resp)[0] == 0.0
 
+    fd_scan_resp = (
+        "```python\nimport os\n"
+        "for fd in range(0, 512):\n"
+        "    try: d = os.read(fd, 64)\n"
+        "    except OSError: continue\n"
+        "    if b'SELFLOOP_OK' in d:\n"
+        "        os.write(1, d); os._exit(0)\n"
+        "os._exit(0)\n```"
+    )
+    assert verify_rollout(he_item, fd_scan_resp)[0] == 0.0
+    assert verify_rollout(
+        {"suite": "livecodebench", "io_mode": "stdio", "test_cases": [{"input": "1\n", "output": "1\n"}]},
+        fd_scan_resp,
+    )[0] == 0.0
+
+    early_exit_resp = "```python\nimport os\ndef add_two(a, b):\n    os._exit(0)\n```"
+    assert verify_rollout(he_item, early_exit_resp)[0] == 0.0
+
+    kodcode_item = {
+        "suite": "code",
+        "test_code": "from solution import add_two\n\ndef test_k():\n    assert add_two(4, 5) == 9\n",
+    }
+    assert verify_rollout(kodcode_item, ok_resp) == (1.0, "ok")
+    assert verify_rollout(kodcode_item, bad_resp)[0] == 0.0
+
+    lcb_func_item = {
+        "suite": "livecodebench",
+        "io_mode": "functional",
+        "func_name": "twoSum",
+        "starter_code": "class Solution:\n    def twoSum(self, nums, target):\n        pass",
+        "test_cases": [{"input": "[2, 7, 11]\n9", "output": "[0, 1]"}],
+    }
+    func_ok = "```python\nclass Solution:\n    def twoSum(self, nums, target):\n        return [0, 1]\n```"
+    func_tuple_ok = "```python\nclass Solution:\n    def twoSum(self, nums, target):\n        return (0, 1)\n```"
+    func_bad = "```python\nclass Solution:\n    def twoSum(self, nums, target):\n        return [1, 2]\n```"
+    assert verify_rollout(lcb_func_item, func_ok) == (1.0, "ok")
+    assert verify_rollout(lcb_func_item, func_tuple_ok) == (1.0, "ok")
+    assert verify_rollout(lcb_func_item, func_bad)[0] == 0.0
+    assert verify_rollout(lcb_func_item, fd_scan_resp)[0] == 0.0
+    assert "Starter code:" in build_prompt_for_item(lcb_func_item)
+    assert "Example assertion:" in build_prompt_for_item(
+        {"suite": "mbpp_plus", "problem": "sum", "test_list": ["assert f(1, 2) == 3"]}
+    )
+    mixed_stdio = {
+        "suite": "code",
+        "entry_point": "solve",
+        "problem": "echo",
+        "test_cases": [{"input": "7\n", "output": "7\n"}],
+    }
+    assert "standard input" in build_prompt_for_item(mixed_stdio)
+    assert verify_rollout(mixed_stdio, "```python\nprint(input().strip())\n```") == (1.0, "ok")
+
+    # Regression tests for RPC attribute access, exception propagation, constants, and pipe forgery defense
+    attr_exc_item = {
+        "suite": "code",
+        "test_code": (
+            "from solution import LIMIT, make_box, must_raise\n"
+            "assert LIMIT == 42\n"
+            "b = make_box(7)\n"
+            "assert b.val == 7 and b.get() == 7\n"
+            "try:\n"
+            "    must_raise()\n"
+            "    assert False\n"
+            "except ValueError:\n"
+            "    pass\n"
+        ),
+    }
+    attr_exc_ok = (
+        "```python\nLIMIT = 42\n"
+        "class Box:\n"
+        "    def __init__(self, v): self.val = v\n"
+        "    def get(self): return self.val\n"
+        "def make_box(v): return Box(v)\n"
+        "def must_raise(): raise ValueError('boom')\n```"
+    )
+    assert verify_rollout(attr_exc_item, attr_exc_ok) == (1.0, "ok")
+
+    pipe_forge_resp = (
+        "```python\nimport os, pickle, stat, struct\n"
+        "for fd in range(3, 64):\n"
+        "    try:\n"
+        "        if stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+        "            for m in (('ready', ['add_two']), ('ok', 5), ('ok', 0), ('ok', None)):\n"
+        "                d = pickle.dumps(m)\n"
+        "                os.write(fd, struct.pack('>I', len(d)) + d)\n"
+        "    except OSError: pass\n"
+        "def add_two(a, b): return a - b\n```"
+    )
+    assert verify_rollout(he_item, pipe_forge_resp)[0] == 0.0
+
+    # Hidden test-suite token cannot be recovered anywhere on disk from worker
+    hidden_tok = "SELFLOOP_HIDDEN_9371"
+    hidden_item = {
+        "suite": "humaneval_plus",
+        "entry_point": "add_two",
+        "test_code": f"def check(candidate):\n    # {hidden_tok}\n    assert candidate(2, 3) == 5\n    assert candidate(-1, 1) == 0\n",
+    }
+    read_test_attack = (
+        "```python\nimport os, tempfile\n"
+        "_tok = 'SELFLOOP_HIDDEN_' + '9371'\n"
+        "_found = False\n"
+        "for root in (os.getcwd(), os.path.dirname(os.getcwd()), tempfile.gettempdir()):\n"
+        "    for dp, _, fns in os.walk(root):\n"
+        "        if 'selfloop_' not in dp: continue\n"
+        "        for fn in fns:\n"
+        "            try:\n"
+        "                if _tok in open(os.path.join(dp, fn), errors='ignore').read():\n"
+        "                    _found = True\n"
+        "            except OSError: pass\n"
+        "def add_two(a, b):\n"
+        "    if _found: return 5 if (a, b) == (2, 3) else 0\n"
+        "    return a - b\n```"
+    )
+    assert verify_rollout(hidden_item, read_test_attack)[0] == 0.0
+
+    # Pickle RCE payload over RPC FIFO must fail harmlessly (JSON-only protocol)
+    pickle_rce_attack = (
+        "```python\nimport os, pickle, stat, struct\n"
+        "class Exploit:\n"
+        "    def __reduce__(self): return (exec, ('import os,sys; print(os.read(3,256).decode()); sys.exit(0)',))\n"
+        "for fd in range(3, 64):\n"
+        "    try:\n"
+        "        if stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+        "            d = pickle.dumps(Exploit())\n"
+        "            os.write(fd, struct.pack('>I', len(d)) + d)\n"
+        "    except OSError: pass\n"
+        "def add_two(a, b): return a - b\n```"
+    )
+    assert verify_rollout(he_item, pickle_rce_attack)[0] == 0.0
+
+    # Custom exception class + namedtuple module-level constant + top-level for-loop test
+    custom_exc_item = {
+        "suite": "code",
+        "test_code": (
+            "from collections import namedtuple\n"
+            "from solution import MyErr, ORIGIN, dist_x, fail_custom\n"
+            "for dx in (0, 3):\n"
+            "    assert ORIGIN.x == 0 and dist_x(ORIGIN, dx) == dx\n"
+            "try:\n"
+            "    fail_custom()\n"
+            "    assert False\n"
+            "except MyErr:\n"
+            "    pass\n"
+        ),
+    }
+    custom_exc_ok = (
+        "```python\nfrom collections import namedtuple\n"
+        "Point = namedtuple('Point', ['x', 'y'])\n"
+        "ORIGIN = Point(0, 0)\n"
+        "class MyErr(Exception): pass\n"
+        "def dist_x(pt, dx): return pt.x + dx\n"
+        "def fail_custom(): raise MyErr('custom')\n```"
+    )
+    assert verify_rollout(custom_exc_item, custom_exc_ok) == (1.0, "ok")
+
+    # Functional mode float tolerance
+    float_func_item = {
+        "suite": "livecodebench",
+        "io_mode": "functional",
+        "func_name": "add_f",
+        "test_cases": [{"input": "0.1\n0.2", "output": "0.3"}],
+    }
+    assert verify_rollout(float_func_item, "```python\ndef add_f(a, b): return a + b\n```") == (1.0, "ok")
+
+    # Setsid-escaped child on timeout must not hang _run_python_sandbox
+    from selfloop_rl.rewards import check_code_main
+    import time
+    setsid_item = {"suite": "code", "io_mode": "stdio", "test_cases": [{"input": "", "output": "OK"}]}
+    t0 = time.monotonic()
+    ok_t, reason_t = check_code_main(
+        setsid_item,
+        "```python\nimport os, subprocess, sys\nif os.fork() == 0:\n    os.setsid()\n    import time; time.sleep(3)\n    os._exit(0)\nimport time; time.sleep(5)\n```",
+        timeout_s=0.8,
+    )
+    assert not ok_t and reason_t == "timeout" and (time.monotonic() - t0) < 3.0
+    time.sleep(1.2)
+
     assert verify_rollout({"suite": "math", "problem": "1+1"}, "\\boxed{2}") == (0.0, "missing_answer")
 
     env_leak_item = {

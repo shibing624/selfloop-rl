@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
 import ast
+import json
 import math
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,36 @@ for _lim, _val in ((_res.RLIMIT_AS, 8 * 1024 * 1024 * 1024), (_res.RLIMIT_CPU, 6
         pass
 del _res, _lim, _val
 """
+
+_RLIMIT_OUTER_PREAMBLE = """import resource as _res
+for _lim, _val in ((_res.RLIMIT_AS, 8 * 1024 * 1024 * 1024), (_res.RLIMIT_FSIZE, 16 * 1024 * 1024), (_res.RLIMIT_CORE, 0)):
+    try:
+        _res.setrlimit(_lim, (_val, _val))
+    except (ValueError, OSError):
+        pass
+del _res, _lim, _val
+"""
+
+_CHILD_PREEXEC_CODE = """def _child_rlimit(cpu_s):
+    import resource as _res
+    for _lim, _val in ((_res.RLIMIT_AS, 8 * 1024 * 1024 * 1024), (_res.RLIMIT_CPU, cpu_s), (_res.RLIMIT_FSIZE, 16 * 1024 * 1024), (_res.RLIMIT_CORE, 0)):
+        try:
+            _res.setrlimit(_lim, (_val, _val))
+        except (ValueError, OSError):
+            pass
+"""
+
+
+def _effective_code_io_mode(item: dict[str, Any]) -> str:
+    m = str(item.get("io_mode", "")).lower()
+    if m in ("stdio", "stdin"):
+        return "stdio"
+    if m in ("functional", "call_based"):
+        return "functional"
+    tc = item.get("test_cases")
+    if isinstance(tc, list) and len(tc) > 0:
+        return "stdio"
+    return "assert"
 
 
 def is_code_item(item: dict[str, Any]) -> bool:
@@ -81,20 +113,37 @@ def build_prompt_for_item(item: dict[str, Any], task: str = "auto") -> str:
             + str(item.get("problem") or item.get("question") or item.get("prompt") or "")
         )
     if eff_task == "code":
-        io_mode = str(item.get("io_mode", "")).lower()
+        io_mode = _effective_code_io_mode(item)
         problem = str(item.get("problem") or item.get("prompt") or "")
-        if io_mode == "stdio" or "test_cases" in item:
+        if io_mode == "stdio":
             return (
                 "Solve the following programming problem in Python. Read from standard input and write to standard output. "
                 "Put your complete self-contained executable Python code inside a single ```python ... ``` block.\n\n"
                 + problem
             )
+        if io_mode == "functional":
+            starter = str(item.get("starter_code") or "").strip()
+            starter_block = f"\n\nStarter code:\n```python\n{starter}\n```" if starter else ""
+            return (
+                "Solve the following programming problem in Python by completing the given starter code. "
+                "Put your complete self-contained Python code inside a single ```python ... ``` block.\n\n"
+                + problem
+                + starter_block
+            )
         ep = str(item.get("entry_point") or "").strip()
-        if ep:
+        if ep and ep.isidentifier():
             return (
                 "Complete the following Python function. Put the complete self-contained Python implementation "
                 f"(including function signature `{ep}` and required imports) inside a single ```python ... ``` block.\n\n"
                 + problem
+            )
+        tlist = item.get("test_list")
+        if isinstance(tlist, list) and tlist:
+            return (
+                "Write a Python function to solve the following task. Make sure the function name matches the assertions below. "
+                "Put your complete executable code inside a single ```python ... ``` block.\n\n"
+                + problem
+                + f"\nExample assertion:\n```python\n{tlist[0]}\n```"
             )
         return (
             "Write a Python function to solve the following task. Put your complete executable code inside a single "
@@ -118,6 +167,9 @@ def _run_python_sandbox(
     stdin_data: str | None = None,
     timeout_s: float = 6.0,
     pass_fds: tuple[int, ...] = (),
+    extra_files: dict[str, str] | None = None,
+    outer_only_rlimit: bool = False,
+    cpu_limit_s: int = 6,
 ) -> tuple[bool, str, str]:
     """Run Python snippet in an env-sanitized tempdir subprocess with RLIMIT_{AS,CPU,FSIZE,CORE}.
 
@@ -129,13 +181,27 @@ def _run_python_sandbox(
         return False, "", "syntax_error"
 
     with tempfile.TemporaryDirectory(prefix="selfloop_code_") as tmpdir:
+        base_real = os.path.realpath(tmpdir)
+        if extra_files:
+            for rel_name, content in extra_files.items():
+                dest = os.path.realpath(os.path.join(base_real, rel_name))
+                if not dest.startswith(base_real + os.sep):
+                    raise ValueError(f"extra_files path escapes sandbox: {rel_name!r}")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "w", encoding="utf-8") as ef:
+                    ef.write(content)
         sp = os.path.join(tmpdir, "run_test.py")
+        if outer_only_rlimit:
+            preamble = _RLIMIT_OUTER_PREAMBLE
+        else:
+            preamble = _RLIMIT_PREAMBLE.replace("(_res.RLIMIT_CPU, 6)", f"(_res.RLIMIT_CPU, {int(cpu_limit_s)})")
         with open(sp, "w", encoding="utf-8") as f:
-            f.write(_RLIMIT_PREAMBLE + script)
+            f.write(preamble + script)
         sub_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": tmpdir,
             "TMPDIR": tmpdir,
+            "SELFLOOP_WORKER_BASE": tempfile.gettempdir(),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "PYTHONNOUSERSITE": "1",
@@ -146,24 +212,77 @@ def _run_python_sandbox(
         }
         if "PYTHONPATH" in os.environ:
             sub_env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        proc = None
         try:
-            proc = subprocess.run(
+            run_kw: dict[str, Any] = {
+                "cwd": tmpdir,
+                "env": sub_env,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "pass_fds": pass_fds,
+                "start_new_session": True,
+            }
+            if stdin_data is not None:
+                run_kw["stdin"] = subprocess.PIPE
+            else:
+                run_kw["stdin"] = subprocess.DEVNULL
+            proc = subprocess.Popen(
                 [sys.executable, sp],
-                cwd=tmpdir,
-                env=sub_env,
-                input=stdin_data,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                pass_fds=pass_fds,
+                **run_kw,
             )
-            return proc.returncode == 0, proc.stdout, ("ok" if proc.returncode == 0 else "runtime_error")
+            stdout_s, stderr_s = proc.communicate(input=stdin_data, timeout=timeout_s)
+            if proc.returncode == 0:
+                return True, stdout_s, "ok"
+            if proc.returncode == -signal.SIGXCPU or "__SELFLOOP_TIMEOUT__" in (stderr_s or ""):
+                return False, "", "timeout"
+            return False, "", "runtime_error"
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.communicate(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
             return False, "", "timeout"
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 def _normalize_stdio(text: str) -> str:
     return "\n".join(line.rstrip() for line in (text or "").strip().splitlines())
+
+
+def _json_approx_eq(got: Any, exp: Any) -> bool:
+    if isinstance(got, (int, float)) and isinstance(exp, (int, float)) and not isinstance(got, bool) and not isinstance(exp, bool):
+        if isinstance(got, float) or isinstance(exp, float):
+            return math.isclose(float(got), float(exp), rel_tol=1e-6, abs_tol=1e-6)
+        return got == exp
+    if isinstance(got, list) and isinstance(exp, list):
+        return len(got) == len(exp) and all(_json_approx_eq(g, e) for g, e in zip(got, exp))
+    if isinstance(got, dict) and isinstance(exp, dict):
+        return got.keys() == exp.keys() and all(_json_approx_eq(got[k], exp[k]) for k in got)
+    return got == exp
 
 
 def _build_test_runner_parts(test_code: str) -> tuple[str, str, str]:
@@ -174,7 +293,7 @@ def _build_test_runner_parts(test_code: str) -> tuple[str, str, str]:
         return "", "", "invalid_test_code"
 
     has_top_level_exec = any(
-        isinstance(node, (ast.Assert, ast.Expr, ast.If))
+        isinstance(node, (ast.Assert, ast.Expr, ast.If, ast.For, ast.While, ast.With, ast.Try))
         for node in tree.body
         if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))
     )
@@ -204,7 +323,7 @@ def _build_test_runner_parts(test_code: str) -> tuple[str, str, str]:
         prefix = "import unittest as _ut_pre\n_ut_pre.main = lambda *a, **kw: None\n"
         parts.append(
             "\nimport unittest as _ut\n"
-            "_suite = _ut.defaultTestLoader.loadTestsFromModule(__import__('__main__'))\n"
+            "_suite = _ut.defaultTestLoader.loadTestsFromModule(globals().get('__selfloop_test_mod__') or __import__('__main__'))\n"
             "_res = _ut.TextTestRunner(verbosity=0).run(_suite)\n"
             "assert _res.testsRun > 0 and _res.wasSuccessful(), 'unittest_failed'\n"
         )
@@ -216,15 +335,88 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
     if not code:
         return False, "no_code"
 
-    io_mode = str(item.get("io_mode", "")).lower()
+    try:
+        compile(code, "<solution>", "exec")
+    except SyntaxError:
+        return False, "syntax_error"
+
+    io_mode = _effective_code_io_mode(item)
     test_cases = item.get("test_cases")
-    if io_mode == "stdio" or (isinstance(test_cases, list) and len(test_cases) > 0):
+    sentinel = f"__SELFLOOP_OK_{secrets.token_hex(8)}__"
+
+    if io_mode == "functional":
         if not isinstance(test_cases, list) or len(test_cases) == 0:
             return False, "missing_test_cases"
+        raw_fn = item.get("func_name") or item.get("entry_point") or ""
+        func_name = str(raw_fn).strip()
+        if not func_name.isidentifier():
+            return False, "missing_func_name"
+        n_cases = len(test_cases)
+        cpu_budget = max(6, int(math.ceil(timeout_s)) * n_cases)
+        wall_budget = max(10.0, timeout_s * n_cases + 4.0)
+        inputs_only = [str(tc.get("input", "")) for tc in test_cases]
+        worker_code = (
+            "from typing import *\n"
+            "import json as _json, math, collections, itertools, heapq, bisect, re, os as _os, sys as _sys\n"
+            "_real_out = _os.fdopen(_os.dup(1), 'w', encoding='utf-8')\n"
+            "_devnull_fd = _os.open(_os.devnull, _os.O_WRONLY)\n"
+            "_os.dup2(_devnull_fd, 1)\n"
+            "_os.close(_devnull_fd)\n"
+            "with open('solution.py', 'r', encoding='utf-8') as _sf:\n"
+            "    exec(compile(_sf.read(), 'solution.py', 'exec'), globals())\n"
+            f"_fn = globals().get({func_name!r})\n"
+            "if _fn is None and 'Solution' in globals():\n"
+            "    try:\n"
+            f"        _fn = getattr(Solution(), {func_name!r})\n"
+            "    except Exception:\n"
+            "        _fn = None\n"
+            "assert _fn is not None, 'missing_function'\n"
+            "with open('inputs.json', 'r', encoding='utf-8') as _cf:\n"
+            "    _inputs = _json.load(_cf)\n"
+            "_outs = []\n"
+            "for _inp in _inputs:\n"
+            "    _args = [_json.loads(line) for line in str(_inp).splitlines() if line.strip()]\n"
+            "    _got = _fn(*_args)\n"
+            "    if isinstance(_got, tuple):\n"
+            "        _got = list(_got)\n"
+            "    _outs.append(_got)\n"
+            "_real_out.write(_json.dumps(_outs))\n"
+            "_real_out.flush()\n"
+        )
+        ok, stdout_s, status = _run_python_sandbox(
+            worker_code,
+            timeout_s=wall_budget,
+            extra_files={"solution.py": code, "inputs.json": json.dumps(inputs_only)},
+            cpu_limit_s=cpu_budget,
+        )
+        if not ok:
+            return False, status
+        try:
+            outs = json.loads(stdout_s)
+        except Exception:
+            return False, "invalid_output"
+        if not isinstance(outs, list) or len(outs) != n_cases:
+            return False, "incomplete_results"
+        for got, tc in zip(outs, test_cases):
+            try:
+                exp = json.loads(str(tc["output"]))
+            except Exception:
+                return False, "invalid_expected"
+            if not _json_approx_eq(got, exp):
+                return False, "wrong_output"
+        return True, "ok"
+
+    if io_mode == "stdio":
+        if not isinstance(test_cases, list) or len(test_cases) == 0:
+            return False, "missing_test_cases"
+        cpu_per_case = max(1, int(math.ceil(timeout_s)))
+        wall_per_case = float(cpu_per_case) + 1.0
         for tc in test_cases:
             stdin_s = str(tc.get("input", ""))
             expected_s = _normalize_stdio(str(tc.get("output", "")))
-            ok, stdout_s, status = _run_python_sandbox(code, stdin_data=stdin_s, timeout_s=timeout_s)
+            ok, stdout_s, status = _run_python_sandbox(
+                code, stdin_data=stdin_s, timeout_s=wall_per_case, cpu_limit_s=cpu_per_case
+            )
             if not ok:
                 return False, status
             if _normalize_stdio(stdout_s) != expected_s:
@@ -241,42 +433,297 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
         return False, "missing_test_code"
 
     entry_point = str(item.get("entry_point") or "").strip()
-    sentinel = f"__SELFLOOP_OK_{secrets.token_hex(8)}__"
-    candidates: list[str] = []
     if "def check(" in test_code:
-        if not entry_point:
+        if not entry_point or not entry_point.isidentifier():
             return False, "missing_entry_point"
         prefix = (
             "import unittest as _ut_pre\n_ut_pre.main = lambda *a, **kw: None\n"
             if "unittest" in test_code
             else ""
         )
-        candidates.append(
-            f"{header}{imp_lines}\n{code}\n\n{prefix}{test_code}\n\ncheck({entry_point})\n"
-        )
-        prompt_prefix = str(item.get("prompt") or "")
-        if prompt_prefix:
-            candidates.append(
-                f"{prompt_prefix}\n{code}\n\n{prefix}{test_code}\n\ncheck({entry_point})\n"
-            )
+        test_script = f"{header}{imp_lines}\n\n{prefix}{test_code}\n\ncheck({entry_point})\n"
     else:
         prefix, suffix, runner_status = _build_test_runner_parts(test_code)
         if runner_status != "ok":
             return False, runner_status
-        candidates.append(f"{header}{imp_lines}\n{code}\n\n{prefix}{test_code}\n{suffix}")
+        test_script = f"{header}{imp_lines}\n\n{prefix}{test_code}\n{suffix}"
+
+    rpc_worker_code = (
+        "import contextlib, json, os, struct, sys\n"
+        "req_fd = int(sys.argv[1])\n"
+        "resp_fd = int(sys.argv[2])\n"
+        "sol_file = sys.argv[3]\n"
+        "def _jenc(x):\n"
+        "    if x is None or isinstance(x, (bool, int, str)):\n"
+        "        return x\n"
+        "    if isinstance(x, float):\n"
+        "        if x != x or x in (float('inf'), float('-inf')):\n"
+        "            raise TypeError('non_finite')\n"
+        "        return x\n"
+        "    if isinstance(x, list):\n"
+        "        return [_jenc(e) for e in x]\n"
+        "    if isinstance(x, tuple):\n"
+        "        return {'__sl__': 'tuple', 'v': [_jenc(e) for e in x]}\n"
+        "    if isinstance(x, set):\n"
+        "        return {'__sl__': 'set', 'v': [_jenc(e) for e in x]}\n"
+        "    if isinstance(x, dict):\n"
+        "        return {'__sl__': 'dict', 'v': [[_jenc(k), _jenc(v)] for k, v in x.items()]}\n"
+        "    raise TypeError('unsupported')\n"
+        "def _jdec(x):\n"
+        "    if isinstance(x, list):\n"
+        "        return [_jdec(e) for e in x]\n"
+        "    if isinstance(x, dict) and '__sl__' in x:\n"
+        "        k = x['__sl__']\n"
+        "        if k == 'tuple': return tuple(_jdec(e) for e in x['v'])\n"
+        "        if k == 'set': return set(_jdec(e) for e in x['v'])\n"
+        "        if k == 'dict': return {_jdec(kv[0]): _jdec(kv[1]) for kv in x['v']}\n"
+        "    return x\n"
+        "def _write_all(fd, data):\n"
+        "    view = memoryview(data)\n"
+        "    while view:\n"
+        "        n = os.write(fd, view)\n"
+        "        view = view[n:]\n"
+        "def _read_exact(fd, n):\n"
+        "    buf = bytearray()\n"
+        "    while len(buf) < n:\n"
+        "        ch = os.read(fd, n - len(buf))\n"
+        "        if not ch:\n"
+        "            raise EOFError()\n"
+        "        buf.extend(ch)\n"
+        "    return bytes(buf)\n"
+        "def _send(obj):\n"
+        "    data = json.dumps(_jenc(obj), allow_nan=False).encode('utf-8')\n"
+        "    _write_all(resp_fd, struct.pack('>I', len(data)) + data)\n"
+        "def _recv():\n"
+        "    n = struct.unpack('>I', _read_exact(req_fd, 4))[0]\n"
+        "    return _jdec(json.loads(_read_exact(req_fd, n).decode('utf-8')))\n"
+        "_ns = {'__name__': '__solution__'}\n"
+        "with open(sol_file, 'r', encoding='utf-8') as _f:\n"
+        "    _src = _f.read()\n"
+        "with open(os.devnull, 'w') as _dn, contextlib.redirect_stdout(_dn):\n"
+        "    exec(compile(_src, sol_file, 'exec'), _ns)\n"
+        "_ready_req = _recv()\n"
+        "if _ready_req[1] != 'ready_req':\n"
+        "    raise RuntimeError('bad_handshake')\n"
+        "_exc_types = [k for k, v in _ns.items() if not k.startswith('__') and isinstance(v, type) and issubclass(v, BaseException)]\n"
+        "_callables = [k for k, v in _ns.items() if not k.startswith('__') and callable(v) and k not in _exc_types]\n"
+        "_objs = {}\n"
+        "_next_id = 1\n"
+        "_consts = {}\n"
+        "_obj_consts = {}\n"
+        "for _k, _v in _ns.items():\n"
+        "    if not _k.startswith('__') and not callable(_v):\n"
+        "        try:\n"
+        "            if type(_v).__module__ != 'builtins':\n"
+        "                raise TypeError('non_builtin')\n"
+        "            json.dumps(_jenc(_v), allow_nan=False)\n"
+        "            _consts[_k] = _v\n"
+        "        except Exception:\n"
+        "            _oid = _next_id\n"
+        "            _next_id += 1\n"
+        "            _objs[_oid] = _v\n"
+        "            _obj_consts[_k] = _oid\n"
+        "_send((_ready_req[0], 'ready', (_callables, _exc_types, _consts, _obj_consts)))\n"
+        "def _unwrap(x):\n"
+        "    if isinstance(x, tuple) and len(x) == 2 and x[0] == '__SELFLOOP_REF__':\n"
+        "        return _objs[x[1]]\n"
+        "    return x\n"
+        "while True:\n"
+        "    _rid, op, *rest = _recv()\n"
+        "    if op == 'quit':\n"
+        "        _send((_rid, 'ok', None))\n"
+        "        break\n"
+        "    try:\n"
+        "        with open(os.devnull, 'w') as _dn, contextlib.redirect_stdout(_dn):\n"
+        "            if op == 'call':\n"
+        "                _uargs = [_unwrap(a) for a in rest[1]]\n"
+        "                _ukw = {k: _unwrap(v) for k, v in rest[2].items()}\n"
+        "                _res = _ns[rest[0]](*_uargs, **_ukw)\n"
+        "            elif op == 'obj_call':\n"
+        "                _uargs = [_unwrap(a) for a in rest[2]]\n"
+        "                _ukw = {k: _unwrap(v) for k, v in rest[3].items()}\n"
+        "                _res = getattr(_objs[rest[0]], rest[1])(*_uargs, **_ukw)\n"
+        "            elif op == 'obj_attr':\n"
+        "                _val = getattr(_objs[rest[0]], rest[1])\n"
+        "                if callable(_val):\n"
+        "                    _send((_rid, 'method', rest[1]))\n"
+        "                    continue\n"
+        "                _res = _val\n"
+        "            else:\n"
+        "                raise RuntimeError('bad_op')\n"
+        "        try:\n"
+        "            if _res is not None and type(_res).__module__ != 'builtins':\n"
+        "                raise TypeError('non_builtin_ret')\n"
+        "            json.dumps(_jenc(_res), allow_nan=False)\n"
+        "            _send((_rid, 'ok', _res))\n"
+        "        except Exception:\n"
+        "            _oid = _next_id\n"
+        "            _next_id += 1\n"
+        "            _objs[_oid] = _res\n"
+        "            _send((_rid, 'obj', _oid))\n"
+        "    except BaseException as _exc:\n"
+        "        _send((_rid, 'err', (type(_exc).__name__, str(_exc))))\n"
+    )
+
+    prompt_prefix = str(item.get("prompt") or "")
+    sol_variants = [code]
+    if prompt_prefix and "def check(" in test_code:
+        sol_variants.append(f"{prompt_prefix}\n{code}\n")
 
     last_status = "failed"
-    for sc in candidates:
+    cpu_budget = max(1, int(math.ceil(timeout_s)))
+    wall_budget = float(cpu_budget) + 6.0
+    for sol_src in sol_variants:
+        status = "failed"
         r_fd, w_fd = os.pipe()
-        try:
+        with tempfile.TemporaryDirectory(prefix="selfloop_w_") as wdir:
+          try:
             os.write(w_fd, sentinel.encode("utf-8"))
             os.close(w_fd)
             w_fd = -1
-            sc_with_pipe = f"{sc}\nimport os as _os_end\nprint(_os_end.read({r_fd}, 64).decode('utf-8'))\n"
-            ok, stdout_s, status = _run_python_sandbox(sc_with_pipe, timeout_s=timeout_s, pass_fds=(r_fd,))
+            outer = (
+                f"{_CHILD_PREEXEC_CODE}\n"
+                "import builtins as _bi, json as _js, os as _os, secrets as _sec, signal as _sig, struct as _st, subprocess as _sp, sys as _sys, types as _tp\n"
+                "_test_src = _sys.stdin.read()\n"
+                f"_wdir = {wdir!r}\n"
+                "_req_r = _req_w = _resp_r = _resp_w = -1\n"
+                "_proc = None\n"
+                "def _jenc(x):\n"
+                "    if x is None or isinstance(x, (bool, int, str)):\n"
+                "        return x\n"
+                "    if isinstance(x, float):\n"
+                "        if x != x or x in (float('inf'), float('-inf')):\n"
+                "            raise TypeError('non_finite')\n"
+                "        return x\n"
+                "    if isinstance(x, list): return [_jenc(e) for e in x]\n"
+                "    if isinstance(x, tuple): return {'__sl__': 'tuple', 'v': [_jenc(e) for e in x]}\n"
+                "    if isinstance(x, set): return {'__sl__': 'set', 'v': [_jenc(e) for e in x]}\n"
+                "    if isinstance(x, dict): return {'__sl__': 'dict', 'v': [[_jenc(k), _jenc(v)] for k, v in x.items()]}\n"
+                "    raise TypeError('unsupported')\n"
+                "def _jdec(x):\n"
+                "    if isinstance(x, list): return [_jdec(e) for e in x]\n"
+                "    if isinstance(x, dict) and '__sl__' in x:\n"
+                "        k = x['__sl__']\n"
+                "        if k == 'tuple': return tuple(_jdec(e) for e in x['v'])\n"
+                "        if k == 'set': return set(_jdec(e) for e in x['v'])\n"
+                "        if k == 'dict': return {_jdec(kv[0]): _jdec(kv[1]) for kv in x['v']}\n"
+                "    return x\n"
+                "def _write_all(fd, data):\n"
+                "    view = memoryview(data)\n"
+                "    while view:\n"
+                "        n = _os.write(fd, view)\n"
+                "        view = view[n:]\n"
+                "def _read_exact(fd, n):\n"
+                "    buf = bytearray()\n"
+                "    while len(buf) < n:\n"
+                "        ch = _os.read(fd, n - len(buf))\n"
+                "        if not ch: raise EOFError('worker_eof')\n"
+                "        buf.extend(ch)\n"
+                "    return bytes(buf)\n"
+                "def _rpc(op, *args):\n"
+                "    _rid = _sec.token_hex(8)\n"
+                "    def _wrap(x): return ('__SELFLOOP_REF__', object.__getattribute__(x, '_oid')) if isinstance(x, _RemoteObj) else x\n"
+                "    if op == 'call':\n"
+                "        _wargs = (args[0], tuple(_wrap(a) for a in args[1]), {k: _wrap(v) for k, v in args[2].items()})\n"
+                "    elif op == 'obj_call':\n"
+                "        _wargs = (args[0], args[1], tuple(_wrap(a) for a in args[2]), {k: _wrap(v) for k, v in args[3].items()})\n"
+                "    else:\n"
+                "        _wargs = args\n"
+                "    data = _js.dumps(_jenc((_rid, op, *_wargs)), allow_nan=False).encode('utf-8')\n"
+                "    _write_all(_req_w, _st.pack('>I', len(data)) + data)\n"
+                "    n = _st.unpack('>I', _read_exact(_resp_r, 4))[0]\n"
+                "    _resp_id, tag, payload = _jdec(_js.loads(_read_exact(_resp_r, n).decode('utf-8')))\n"
+                "    if _resp_id != _rid:\n"
+                "        raise RuntimeError('rpc_nonce_mismatch')\n"
+                "    if tag in ('ok', 'ready'): return payload\n"
+                "    if tag == 'obj': return _RemoteObj(payload)\n"
+                "    if tag == 'method':\n"
+                "        _oid, _mname = args[0], payload\n"
+                "        return lambda *a, **kw: _rpc('obj_call', _oid, _mname, a, kw)\n"
+                "    _ename, _emsg = payload\n"
+                "    _ecls = _exc_map.get(_ename) or getattr(_bi, _ename, RuntimeError)\n"
+                "    if not isinstance(_ecls, type) or not issubclass(_ecls, BaseException):\n"
+                "        _ecls = RuntimeError\n"
+                "    raise _ecls(_emsg)\n"
+                "_exc_map = {}\n"
+                "class _RemoteObj:\n"
+                "    def __init__(self, oid): object.__setattr__(self, '_oid', oid)\n"
+                "    def __getattr__(self, name): return _rpc('obj_attr', object.__getattribute__(self, '_oid'), name)\n"
+                "try:\n"
+                "    with open(_os.path.join(_wdir, 'solution.py'), 'w', encoding='utf-8') as _sf:\n"
+                f"        _sf.write({sol_src!r})\n"
+                "    with open(_os.path.join(_wdir, 'rpc_worker.py'), 'w', encoding='utf-8') as _wf:\n"
+                f"        _wf.write({rpc_worker_code!r})\n"
+                "    _req_r, _req_w = _os.pipe()\n"
+                "    _resp_r, _resp_w = _os.pipe()\n"
+                "    _proc = _sp.Popen([_sys.executable, 'rpc_worker.py', str(_req_r), str(_resp_w), 'solution.py'], "
+                "cwd=_wdir, stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, "
+                f"pass_fds=(_req_r, _resp_w), preexec_fn=lambda: _child_rlimit({cpu_budget}))\n"
+                "    _os.close(_req_r); _req_r = -1\n"
+                "    _os.close(_resp_w); _resp_w = -1\n"
+                "    _callables, _exc_types, _consts, _obj_consts = _rpc('ready_req')\n"
+                "    _sol_mod = _tp.ModuleType('solution')\n"
+                "    _test_mod = _tp.ModuleType('__selfloop_test__')\n"
+                "    _test_ns = _test_mod.__dict__\n"
+                "    _test_ns['__selfloop_test_mod__'] = _test_mod\n"
+                f"    exec(compile({header!r}, '<header>', 'exec'), _test_ns)\n"
+                "    for _en in _exc_types:\n"
+                "        _ec = type(_en, (Exception,), {})\n"
+                "        _exc_map[_en] = _ec\n"
+                "        setattr(_sol_mod, _en, _ec)\n"
+                "        _test_ns[_en] = _ec\n"
+                "    for _ck, _cv in _consts.items():\n"
+                "        setattr(_sol_mod, _ck, _cv)\n"
+                "        _test_ns[_ck] = _cv\n"
+                "    for _ck, _oid in _obj_consts.items():\n"
+                "        _ro = _RemoteObj(_oid)\n"
+                "        setattr(_sol_mod, _ck, _ro)\n"
+                "        _test_ns[_ck] = _ro\n"
+                "    for _cname in _callables:\n"
+                "        def _make_proxy(_n=_cname):\n"
+                "            def _proxy(*a, **kw): return _rpc('call', _n, a, kw)\n"
+                "            _proxy.__name__ = _n\n"
+                "            return _proxy\n"
+                "        _p = _make_proxy()\n"
+                "        setattr(_sol_mod, _cname, _p)\n"
+                "        _test_ns[_cname] = _p\n"
+                "    _sys.modules['solution'] = _sol_mod\n"
+                "    exec(compile(_test_src, '<test_suite>', 'exec'), _test_ns)\n"
+                "    _rpc('quit')\n"
+                "    _rc = _proc.wait(timeout=2.0)\n"
+                "    if _rc == -_sig.SIGXCPU:\n"
+                "        print('__SELFLOOP_TIMEOUT__', file=_sys.stderr)\n"
+                "        _sys.exit(124)\n"
+                "    assert _rc == 0, 'worker_nonzero'\n"
+                f"    print(_os.read({r_fd}, 256).decode('utf-8'))\n"
+                "except EOFError:\n"
+                "    if _proc is not None:\n"
+                "        try:\n"
+                "            if _proc.wait(timeout=0.5) == -_sig.SIGXCPU:\n"
+                "                print('__SELFLOOP_TIMEOUT__', file=_sys.stderr)\n"
+                "                _sys.exit(124)\n"
+                "        except Exception: pass\n"
+                "    raise\n"
+                "finally:\n"
+                "    if _proc is not None and _proc.poll() is None:\n"
+                "        try: _proc.kill()\n"
+                "        except ProcessLookupError: pass\n"
+                "        _proc.wait()\n"
+                "    for _fd in (_req_r, _req_w, _resp_r, _resp_w):\n"
+                "        if _fd >= 0:\n"
+                "            try: _os.close(_fd)\n"
+                "            except OSError: pass\n"
+            )
+            ok, stdout_s, status = _run_python_sandbox(
+                outer,
+                stdin_data=test_script,
+                timeout_s=wall_budget,
+                pass_fds=(r_fd,),
+                outer_only_rlimit=True,
+            )
             if ok and sentinel in stdout_s:
                 return True, "ok"
-        finally:
+          finally:
             if w_fd >= 0:
                 os.close(w_fd)
             os.close(r_fd)
