@@ -296,6 +296,23 @@ def test_verify_rollout_code_modes():
     }
     assert verify_rollout(float_func_item, "```python\ndef add_f(a, b): return a + b\n```") == (1.0, "ok")
 
+    # Complex, inf, Counter, and >4300-digit bigint round-trip over JSON RPC
+    special_rpc_item = {
+        "suite": "code",
+        "test_code": (
+            "import collections\n"
+            "from solution import f_special\n"
+            "c, inf_v, cnt, big = f_special(1+2j)\n"
+            "assert c == (2+4j) and inf_v == float('inf') and isinstance(cnt, collections.Counter) and cnt['a'] == 2 and big == 10**5000\n"
+        ),
+    }
+    special_rpc_ok = (
+        "```python\nimport collections\n"
+        "def f_special(z):\n"
+        "    return z * 2, float('inf'), collections.Counter('aba'), 10**5000\n```"
+    )
+    assert verify_rollout(special_rpc_item, special_rpc_ok) == (1.0, "ok")
+
     # Setsid-escaped child on timeout must not hang _run_python_sandbox
     from selfloop_rl.rewards import check_code_main
     import time

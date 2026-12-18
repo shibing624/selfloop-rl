@@ -449,7 +449,9 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
         test_script = f"{header}{imp_lines}\n\n{prefix}{test_code}\n{suffix}"
 
     rpc_worker_code = (
-        "import contextlib, json, os, struct, sys\n"
+        "import collections, contextlib, json, math, os, struct, sys\n"
+        "if hasattr(sys, 'set_int_max_str_digits'):\n"
+        "    sys.set_int_max_str_digits(0)\n"
         "req_fd = int(sys.argv[1])\n"
         "resp_fd = int(sys.argv[2])\n"
         "sol_file = sys.argv[3]\n"
@@ -457,9 +459,13 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
         "    if x is None or isinstance(x, (bool, int, str)):\n"
         "        return x\n"
         "    if isinstance(x, float):\n"
-        "        if x != x or x in (float('inf'), float('-inf')):\n"
-        "            raise TypeError('non_finite')\n"
+        "        if math.isnan(x): return {'__sl__': 'float', 'v': 'nan'}\n"
+        "        if math.isinf(x): return {'__sl__': 'float', 'v': 'inf' if x > 0 else '-inf'}\n"
         "        return x\n"
+        "    if isinstance(x, complex):\n"
+        "        return {'__sl__': 'complex', 'v': [_jenc(x.real), _jenc(x.imag)]}\n"
+        "    if isinstance(x, collections.Counter):\n"
+        "        return {'__sl__': 'counter', 'v': [[_jenc(k), _jenc(v)] for k, v in x.items()]}\n"
         "    if isinstance(x, list):\n"
         "        return [_jenc(e) for e in x]\n"
         "    if isinstance(x, tuple):\n"
@@ -474,6 +480,9 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
         "        return [_jdec(e) for e in x]\n"
         "    if isinstance(x, dict) and '__sl__' in x:\n"
         "        k = x['__sl__']\n"
+        "        if k == 'float': return float(x['v'])\n"
+        "        if k == 'complex': return complex(_jdec(x['v'][0]), _jdec(x['v'][1]))\n"
+        "        if k == 'counter': return collections.Counter({_jdec(kv[0]): _jdec(kv[1]) for kv in x['v']})\n"
         "        if k == 'tuple': return tuple(_jdec(e) for e in x['v'])\n"
         "        if k == 'set': return set(_jdec(e) for e in x['v'])\n"
         "        if k == 'dict': return {_jdec(kv[0]): _jdec(kv[1]) for kv in x['v']}\n"
@@ -552,7 +561,7 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
         "            else:\n"
         "                raise RuntimeError('bad_op')\n"
         "        try:\n"
-        "            if _res is not None and type(_res).__module__ != 'builtins':\n"
+        "            if _res is not None and type(_res).__module__ != 'builtins' and not isinstance(_res, collections.Counter):\n"
         "                raise TypeError('non_builtin_ret')\n"
         "            json.dumps(_jenc(_res), allow_nan=False)\n"
         "            _send((_rid, 'ok', _res))\n"
@@ -571,7 +580,7 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
         sol_variants.append(f"{prompt_prefix}\n{code}\n")
 
     last_status = "failed"
-    cpu_budget = max(1, int(math.ceil(timeout_s)))
+    cpu_budget = max(1, int(math.ceil(timeout_s)) * (4 if timeout_s >= 2.0 else 1))
     wall_budget = float(cpu_budget) + 6.0
     for sol_src in sol_variants:
         status = "failed"
@@ -583,7 +592,9 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
             w_fd = -1
             outer = (
                 f"{_CHILD_PREEXEC_CODE}\n"
-                "import builtins as _bi, json as _js, os as _os, secrets as _sec, signal as _sig, struct as _st, subprocess as _sp, sys as _sys, types as _tp\n"
+                "import builtins as _bi, collections as _col, json as _js, math as _mh, os as _os, secrets as _sec, signal as _sig, struct as _st, subprocess as _sp, sys as _sys, types as _tp\n"
+                "if hasattr(_sys, 'set_int_max_str_digits'):\n"
+                "    _sys.set_int_max_str_digits(0)\n"
                 "_test_src = _sys.stdin.read()\n"
                 f"_wdir = {wdir!r}\n"
                 "_req_r = _req_w = _resp_r = _resp_w = -1\n"
@@ -592,9 +603,11 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
                 "    if x is None or isinstance(x, (bool, int, str)):\n"
                 "        return x\n"
                 "    if isinstance(x, float):\n"
-                "        if x != x or x in (float('inf'), float('-inf')):\n"
-                "            raise TypeError('non_finite')\n"
+                "        if _mh.isnan(x): return {'__sl__': 'float', 'v': 'nan'}\n"
+                "        if _mh.isinf(x): return {'__sl__': 'float', 'v': 'inf' if x > 0 else '-inf'}\n"
                 "        return x\n"
+                "    if isinstance(x, complex): return {'__sl__': 'complex', 'v': [_jenc(x.real), _jenc(x.imag)]}\n"
+                "    if isinstance(x, _col.Counter): return {'__sl__': 'counter', 'v': [[_jenc(k), _jenc(v)] for k, v in x.items()]}\n"
                 "    if isinstance(x, list): return [_jenc(e) for e in x]\n"
                 "    if isinstance(x, tuple): return {'__sl__': 'tuple', 'v': [_jenc(e) for e in x]}\n"
                 "    if isinstance(x, set): return {'__sl__': 'set', 'v': [_jenc(e) for e in x]}\n"
@@ -604,6 +617,9 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
                 "    if isinstance(x, list): return [_jdec(e) for e in x]\n"
                 "    if isinstance(x, dict) and '__sl__' in x:\n"
                 "        k = x['__sl__']\n"
+                "        if k == 'float': return float(x['v'])\n"
+                "        if k == 'complex': return complex(_jdec(x['v'][0]), _jdec(x['v'][1]))\n"
+                "        if k == 'counter': return _col.Counter({_jdec(kv[0]): _jdec(kv[1]) for kv in x['v']})\n"
                 "        if k == 'tuple': return tuple(_jdec(e) for e in x['v'])\n"
                 "        if k == 'set': return set(_jdec(e) for e in x['v'])\n"
                 "        if k == 'dict': return {_jdec(kv[0]): _jdec(kv[1]) for kv in x['v']}\n"
