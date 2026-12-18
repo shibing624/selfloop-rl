@@ -773,8 +773,8 @@ class LoopedQwen4Moe(nn.Module):
                     g, _ = m.effective_gates(p_i, r_i)
                     gammas.append(float((torch.tanh(g).abs() if self.loop_cfg.delta_rms_match else g.abs()).mean().item()))
             g_mean = (sum(gammas) / len(gammas)) if gammas else 0.0
-            lbs = [mod.lora_b.float().pow(2).mean().sqrt() for mod in (self._core_loras + self._coda_loras)]
-            lb_rms = float((sum(lbs) / len(lbs)).item()) if lbs else 0.0
+            lbs = [float(mod.lora_b.float().pow(2).mean().sqrt().item()) for mod in (self._core_loras + self._coda_loras)]
+            lb_rms = (sum(lbs) / len(lbs)) if lbs else 0.0
             return {
                 "mean_abs_tanh_gs": round(sum(tgs_vals) / len(tgs_vals), 5),
                 "max_abs_tanh_gs": round(tgs_max, 5),
