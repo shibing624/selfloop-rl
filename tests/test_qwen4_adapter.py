@@ -419,3 +419,30 @@ def test_chunked_head_ce_kl_stop_with_progressive_margin():
     assert float(res["ce"].item()) > 0.0
     assert float(res["kl"].item()) >= 0.0
     assert float(res["stop"].item()) >= 0.0
+
+
+def test_from_checkpoint_is_idempotent_on_same_pipeline(tmp_path: Path):
+    from selfloop_rl.qwen4_adapter.loop_math import HorizonLoRALinear
+    from selfloop_rl.qwen4_adapter.qwen4_moe_loop import LoRARouterWrapper
+
+    m1 = _make_tiny_looped_model()
+    with torch.no_grad():
+        for mod in m1._core_loras + m1._coda_loras:
+            mod.lora_b.add_(0.05)
+    ckpt = tmp_path / "loop_idem.safetensors"
+    m1.save_alesha_v3_checkpoint(ckpt, step=3)
+    ah, cmm, cm, pe0, pe1 = _dummy_anchor_inputs()
+    with torch.no_grad():
+        h1 = m1.forward_from_anchor(ah, cmm, cm, pe0, pe1, num_passes=3).last_hidden_state
+    # Re-loading on the exact same base_model / pipeline must unwrap cleanly without double-wrapping LoRAs
+    m2 = LoopedQwen4Moe.from_checkpoint(m1.base_model, ckpt, verify_sha256=True)
+    with torch.no_grad():
+        h2 = m2.forward_from_anchor(ah, cmm, cm, pe0, pe1, num_passes=3).last_hidden_state
+    assert torch.equal(h1, h2)
+    # And loading an alesha_v3 (rank=0) checkpoint onto the same already-wrapped pipeline must also unwrap cleanly
+    m_old = _make_tiny_looped_model(lora_rank=0, coda_lora_rank=0, coda_lora_layers=0, gate_lora_rank=0, coda_gate_lora_rank=0)
+    old_ckpt = tmp_path / "old.safetensors"
+    m_old.save_alesha_v3_checkpoint(old_ckpt, step=1)
+    m_old2 = LoopedQwen4Moe.from_checkpoint(m2.base_model, old_ckpt, verify_sha256=True)
+    assert len(m_old2._core_loras) == 0 and len(m_old2._coda_loras) == 0
+    assert not any(isinstance(mod, (HorizonLoRALinear, LoRARouterWrapper)) for mod in m_old2.text_model.modules())

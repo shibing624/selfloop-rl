@@ -608,6 +608,8 @@ class LoopedQwen4Moe(nn.Module):
         )
         self._core_loras: List[HorizonLoRALinear] = []
         self._coda_loras: List[HorizonLoRALinear] = []
+        # Ensure idempotent wrapping when re-instantiating on an already-wrapped pipeline/model.
+        self.unwrap_adapters()
 
         if loop_cfg.lora_rank > 0 or loop_cfg.gate_lora_rank > 0:
             for lid in range(loop_cfg.core_start, loop_cfg.core_end):
@@ -676,9 +678,10 @@ class LoopedQwen4Moe(nn.Module):
         wrapped: List[HorizonLoRALinear] = []
         per_pass = self.loop_cfg.per_pass_conditioning and max_extra_passes > 0
 
-        def _make(lin: nn.Linear, r: int = rank) -> HorizonLoRALinear:
+        def _make(lin: nn.Module, r: int = rank) -> HorizonLoRALinear:
+            base_lin = lin.base if isinstance(lin, HorizonLoRALinear) else lin
             w = HorizonLoRALinear(
-                lin,
+                base_lin,
                 rank=r,
                 alpha=alpha,
                 max_extra_passes=max_extra_passes,
@@ -703,8 +706,9 @@ class LoopedQwen4Moe(nn.Module):
                 setattr(sh, site, _make(getattr(sh, site)))
 
         if gate_rank > 0:
+            base_gate = layer.mlp.gate.base_router if isinstance(layer.mlp.gate, LoRARouterWrapper) else layer.mlp.gate
             router_wrap = LoRARouterWrapper(
-                layer.mlp.gate,
+                base_gate,
                 rank=gate_rank,
                 alpha=alpha,
                 max_extra_passes=max_extra_passes,
