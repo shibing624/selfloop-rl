@@ -19,6 +19,10 @@ if TYPE_CHECKING:
     import torch
 
 _BOXED_RE = re.compile(r"\\boxed\{")
+_MCQ_ANS_RE = re.compile(
+    r"(?i:final\s+answer|answer)\s*(?::|\bis\b)\s*:?\s*(?:\*\*|__)?\s*\(?\s*([A-Z])\s*\)?(?=\s|\*\*|__|[\.,;]|$)"
+)
+_MCQ_LATEX_WRAP_RE = re.compile(r"\\(?:text|textbf|mathbf|mathrm|mathrm|textit|emph)\s*\{([^{}]*)\}")
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _STRIP_SPECIAL_RE = re.compile(r"<\|im_end\|>|<\|im_start\|>|<\|endoftext\|>|<\|end_of_text\|>")
 
@@ -31,6 +35,7 @@ _HARD_DIFFICULTY_KEYS = frozenset(
 _CODE_SUITE_KEYS = frozenset(
     {"code", "humaneval", "humaneval_plus", "mbpp", "mbppplus", "mbpp_plus", "lcb", "livecodebench", "taco", "kodcode", "apps"}
 )
+_MCQ_SUITE_KEYS = frozenset({"mmlu_pro", "gpqa", "mcq"})
 
 
 _RLIMIT_PREAMBLE = """import resource as _res
@@ -104,9 +109,15 @@ def build_prompt_for_item(item: dict[str, Any], task: str = "auto") -> str:
         ):
             eff_task = "code"
         elif "answer" in item or "math" in suite or suite in ("gsm8k", "aime", "aime24", "aime25", "dapo"):
-            eff_task = "math"
+            eff_task = "mcq" if suite in _MCQ_SUITE_KEYS else "math"
         else:
             eff_task = "general"
+    if eff_task == "mcq":
+        return (
+            "Answer the following multiple-choice question. Think carefully, and put only the final option letter "
+            "inside \\boxed{} (e.g., \\boxed{A}).\n\n"
+            + str(item.get("problem") or item.get("question") or item.get("prompt") or "")
+        )
     if eff_task == "math":
         return (
             "Solve the following math problem step by step, and put your final answer within \\boxed{}.\n\n"
@@ -748,15 +759,20 @@ def check_code_main(item: dict[str, Any], solution_str: str, timeout_s: float = 
 
 
 def verify_rollout(item: dict[str, Any], response_text: str, *, task: str = "auto") -> tuple[float, str]:
-    """Unified verifiable Math + Coding scorer returning `(1.0 if exact_pass else 0.0, reason)`."""
+    """Unified verifiable Math + Coding + MCQ scorer returning `(1.0 if exact_pass else 0.0, reason)`."""
     eff_task = str(task).lower()
     use_code = (eff_task == "code") or (eff_task == "auto" and is_code_item(item))
     if use_code:
         ok, reason = check_code_main(item, response_text)
         return (1.0 if ok else 0.0), reason
+    suite = str(item.get("suite", "")).lower()
+    use_mcq = (eff_task == "mcq") or (eff_task == "auto" and suite in _MCQ_SUITE_KEYS)
     ans = item.get("answer")
     if ans is None or str(ans).strip() == "":
         return 0.0, "missing_answer"
+    if use_mcq:
+        ok, reason = check_mcq_main(response_text, str(ans))
+        return (1.0 if ok else 0.0), reason
     ok, reason = check_math_main(response_text, str(ans))
     return (1.0 if ok else 0.0), reason
 
@@ -802,6 +818,72 @@ def resolve_length_schedule(
             if key in _HARD_DIFFICULTY_KEYS:
                 return 850, 2400
     return int(default_target), int(default_ramp)
+
+
+def _extract_last_boxed_content(text: str) -> str:
+    matches = list(_BOXED_RE.finditer(text))
+    if not matches:
+        return ""
+    start = matches[-1].end()
+    depth = 1
+    pos = start
+    n = len(text)
+    while pos < n and depth > 0:
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:pos]
+        pos += 1
+    return ""
+
+
+def _normalize_mcq_letter(raw: str) -> str:
+    s = str(raw or "").strip()
+    for _ in range(4):
+        nxt = _MCQ_LATEX_WRAP_RE.sub(r" \1 ", s)
+        if nxt == s:
+            break
+        s = nxt
+    s = s.replace("\\(", "(").replace("\\)", ")").replace("$", "").strip()
+    m = re.match(r"^\(?\s*([A-Za-z])(?:\s*[\)\.:,].*|\s*)$", s)
+    if m:
+        return m.group(1).upper()
+    m_phrase = re.match(r"^\(?\s*([A-Z])\s+(?:is\s+(?:correct|right|the\b)|option\b).*$", s)
+    return m_phrase.group(1) if m_phrase else ""
+
+
+def check_mcq_main(solution_str: str, ground_truth: str) -> tuple[bool, str]:
+    gt = _normalize_mcq_letter(ground_truth)
+    if not gt:
+        return False, "missing_answer"
+    text = solution_str or ""
+    body = text.split("</think>")[-1].strip() if "</think>" in text else text.strip()
+    if body:
+        boxed_inner = _extract_last_boxed_content(body)
+        if boxed_inner:
+            pred = _normalize_mcq_letter(boxed_inner)
+            if pred:
+                return (pred == gt), ("ok" if pred == gt else "wrong_answer")
+        ans_m = _MCQ_ANS_RE.findall(body)
+        if ans_m:
+            pred = ans_m[-1].upper()
+            return (pred == gt), ("ok" if pred == gt else "wrong_answer")
+        last_line = next((ln.strip() for ln in reversed(body.splitlines()) if ln.strip()), "")
+        m_line = re.fullmatch(r"(?:\*\*|__)?\(?([A-Za-z])\)?(?:\*\*|__)?\.?", last_line)
+        if m_line:
+            pred = m_line.group(1).upper()
+            return (pred == gt), ("ok" if pred == gt else "wrong_answer")
+    boxed_full = _extract_last_boxed_content(text)
+    if boxed_full:
+        pred = _normalize_mcq_letter(boxed_full)
+        if pred:
+            return (pred == gt), ("ok" if pred == gt else "wrong_answer")
+    if not body:
+        return False, "empty"
+    return False, "no_mcq_answer"
 
 
 def check_math_main(solution_str: str, ground_truth: str) -> tuple[bool, str]:

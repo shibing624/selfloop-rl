@@ -387,6 +387,19 @@ def test_generator_step_forward_control_t1_matches_forward(monkeypatch):
     assert torch.allclose(logits_fwd_ctrl, logits_gen_ctrl, atol=1e-6)
     assert not torch.allclose(logits_fwd_ctrl, logits_fwd_stock)
 
+    # Batch > 1 coverage for num_passes=1 and multi-pass _step_forward return sites
+    ids_b2 = torch.tensor([[1, 5, 7, 9, 11], [2, 6, 8, 10, 12]], dtype=torch.long)
+    am_b2 = torch.ones_like(ids_b2)
+    pos3_b2 = torch.arange(ids_b2.shape[1]).view(1, 1, -1).expand(3, 2, -1)
+    with torch.no_grad():
+        for npass in (1, 2):
+            l_fwd = model(ids_b2, attention_mask=am_b2, position_ids=pos3_b2, num_passes=npass)[:, -1, :]
+            l_gen = gen._step_forward(
+                ids_b2, am_b2, pos3_b2, base_cache=None, extra_caches=[None] * (npass - 1), num_passes=npass, loop_cd_omega=0.0, loop_cd_ref="first"
+            )
+            assert l_gen.shape == l_fwd.shape
+            assert torch.allclose(l_fwd, l_gen, atol=1e-6)
+
 
 def test_chunked_head_ce_kl_stop_with_progressive_margin():
     torch.manual_seed(1)

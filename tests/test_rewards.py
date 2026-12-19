@@ -375,3 +375,26 @@ def test_adaptive_length_schedule_and_prompt_builder():
 
     assert "\\boxed{}" in build_prompt_for_item({"problem": "1+1=?", "answer": "2"})
     assert "standard input" in build_prompt_for_item({"problem": "sum", "io_mode": "stdio", "test_cases": []})
+
+
+def test_verify_rollout_mcq_modes():
+    mcq_item = {"suite": "mmlu_pro", "prompt_text": "Pick one", "answer": "C"}
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{C}") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{\\text{C}}") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{\\textbf{C}}") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{(C)}") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{C\\)}") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{\\text{C} \\text{ is correct}}") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n\\boxed{AB}") == (0.0, "no_mcq_answer")
+    assert verify_rollout({"suite": "mmlu_pro", "answer": "A"}, "<think>x</think>\nThe answer is a tie") == (0.0, "no_mcq_answer")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\nAnswer: C") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\n**Answer:** C") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>reasoning</think>\nThe final answer is: **C**") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>\\boxed{C}</think>\nDone.") == (1.0, "ok")
+    assert verify_rollout(mcq_item, "<think>\\boxed{C}</think>") == (1.0, "ok")
+    assert verify_rollout({"suite": "mmlu_pro", "answer": "A"}, "<think>The answer is A.</think>\nCannot determine.") == (0.0, "no_mcq_answer")
+    assert verify_rollout({"suite": "mmlu_pro", "answer": "(C)"}, "</think>\n\\boxed{C}") == (1.0, "ok")
+    assert verify_rollout({"suite": "mmlu_pro", "answer": "C. Option text"}, "</think>\n\\boxed{C}") == (1.0, "ok")
+    assert verify_rollout({"suite": "gpqa", "prompt_text": "Q", "answer": "D"}, "</think>\n(D)") == (1.0, "ok")
+    assert verify_rollout({"suite": "gpqa", "prompt_text": "Q", "answer": "D"}, "</think>\n\\boxed{A}") == (0.0, "wrong_answer")
+    assert "boxed" in build_prompt_for_item({"question": "Q?", "answer": "A"}, task="mcq")

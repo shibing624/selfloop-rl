@@ -1667,7 +1667,7 @@ class BatchedLoopedQwen4MoeGenerator:
                     stream_h = m._run_layer(lid, stream_h, cmm, cm, pe0, pe1, cache=base_cache, is_coda=True)
                 if stream_h.device != m.dev1:
                     stream_h = stream_h.to(m.dev1)
-                return m.lm_head(m.text_model.hyper_connection_mixer(stream_h))[:, -1, :]
+                return m.lm_head(m.text_model.hyper_connection_mixer(stream_h[:, -1:, :]))[:, -1, :]
 
             anchor_h = stream_h
             is_core_exit = m.loop_cfg.mixer_source == "core_exit"
@@ -1684,7 +1684,7 @@ class BatchedLoopedQwen4MoeGenerator:
                     stream_h = m._run_layer(lid, stream_h, cmm, cm, pe0, pe1, cache=base_cache)
                 if stream_h.device != m.dev1:
                     stream_h = stream_h.to(m.dev1)
-                return m.lm_head(m.text_model.hyper_connection_mixer(stream_h))[:, -1, :]
+                return m.lm_head(m.text_model.hyper_connection_mixer(stream_h[:, -1:, :]))[:, -1, :]
 
             s_0 = stream_h
             s_prev = s_0
@@ -1742,7 +1742,7 @@ class BatchedLoopedQwen4MoeGenerator:
                 h_coda = m._run_layer(lid, h_coda, cmm, cm, pe0, pe1, cache=base_cache, is_coda=True)
             if h_coda.device != m.dev1:
                 h_coda = h_coda.to(m.dev1)
-            return m.lm_head(m.text_model.hyper_connection_mixer(h_coda))[:, -1, :]
+            return m.lm_head(m.text_model.hyper_connection_mixer(h_coda[:, -1:, :]))[:, -1, :]
         finally:
             m._set_core_lora_state(False)
             m._set_coda_lora_state(False)

@@ -459,6 +459,22 @@ def _split_and_write_outputs(
     }
 
 
+def _terminate_workers(procs: List[mp.Process], timeout_s: float = 5.0) -> List[int]:
+    for q in procs:
+        if q.is_alive():
+            q.terminate()
+    deadline = time.monotonic() + timeout_s
+    for q in procs:
+        rem = max(0.0, deadline - time.monotonic())
+        q.join(timeout=rem)
+    for q in procs:
+        if q.is_alive():
+            q.kill()
+    for q in procs:
+        q.join(timeout=2.0)
+    return [q.pid for q in procs if q.is_alive() and q.pid is not None]
+
+
 def main() -> None:
     mp.set_start_method("spawn", force=True)
     ap = argparse.ArgumentParser(description="Build Math+Coding compact SFT dataset and RL hard pool via rejection sampling")
@@ -524,26 +540,39 @@ def main() -> None:
     shard_dir = Path(tempfile.mkdtemp(prefix=f".{out_sft.stem}_shards_", dir=str(out_sft.parent)))
     args_dict = vars(args)
 
+    procs: List[mp.Process] = []
     try:
-        procs: List[mp.Process] = []
         for idx, pair in enumerate(pairs):
             p = mp.Process(target=worker_target, args=(idx, len(pairs), pair, items, args_dict, str(shard_dir)))
             p.start()
             procs.append(p)
+        while any(p.is_alive() for p in procs):
+            for p in procs:
+                if not p.is_alive() and p.exitcode not in (None, 0):
+                    stuck = _terminate_workers(procs)
+                    raise RuntimeError(
+                        f"Dataset worker exited with code {p.exitcode} (shards kept at {shard_dir}, stuck={stuck})"
+                    )
+            time.sleep(0.5)
         for p in procs:
             p.join()
             if p.exitcode != 0:
-                raise RuntimeError(f"Dataset worker exited with code {p.exitcode}")
+                stuck = _terminate_workers(procs)
+                raise RuntimeError(
+                    f"Dataset worker exited with code {p.exitcode} (shards kept at {shard_dir}, stuck={stuck})"
+                )
+    except BaseException:
+        _terminate_workers(procs)
+        raise
 
-        by_rank = [json.loads((shard_dir / f"rank{r}.json").read_text(encoding="utf-8")) for r in range(len(pairs))]
-        merged: List[Dict[str, Any]] = []
-        max_len = max((len(x) for x in by_rank), default=0)
-        for j in range(max_len):
-            for r in range(len(pairs)):
-                if j < len(by_rank[r]):
-                    merged.append(by_rank[r][j])
-    finally:
-        shutil.rmtree(shard_dir, ignore_errors=True)
+    by_rank = [json.loads((shard_dir / f"rank{r}.json").read_text(encoding="utf-8")) for r in range(len(pairs))]
+    merged: List[Dict[str, Any]] = []
+    max_len = max((len(x) for x in by_rank), default=0)
+    for j in range(max_len):
+        for r in range(len(pairs)):
+            if j < len(by_rank[r]):
+                merged.append(by_rank[r][j])
+    shutil.rmtree(shard_dir, ignore_errors=True)
 
     summary = _split_and_write_outputs(
         merged,

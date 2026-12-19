@@ -227,7 +227,7 @@ def main() -> None:
     ap.add_argument("--ckpt", default="", help="Path or HF repo:file to alesha_v3 safetensors adapter")
     ap.add_argument("--eval_jsonl", required=True)
     ap.add_argument("--out_json", required=True)
-    ap.add_argument("--task", default="auto", choices=["auto", "math", "code"])
+    ap.add_argument("--task", default="auto", choices=["auto", "math", "code", "mcq"])
     ap.add_argument("--arms", default="t1:1:0.0,t3:3:0.0,t5:5:0.0")
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     ap.add_argument("--gpus_per_replica", type=int, default=2, choices=[1, 2])

@@ -500,6 +500,20 @@ def _train_worker(
         dist.destroy_process_group()
 
 
+def _terminate_workers(procs: List[mp.Process], timeout_s: float = 5.0) -> None:
+    for q in procs:
+        if q.is_alive():
+            q.terminate()
+    deadline = time.monotonic() + timeout_s
+    for q in procs:
+        q.join(timeout=max(0.0, deadline - time.monotonic()))
+    for q in procs:
+        if q.is_alive():
+            q.kill()
+    for q in procs:
+        q.join(timeout=2.0)
+
+
 def main() -> None:
     mp.set_start_method("spawn", force=True)
     ap = argparse.ArgumentParser(description="Two-Stage Channel-First Multi-Depth SFT for Looped Qwen4-35B-A3B")
@@ -577,24 +591,25 @@ def main() -> None:
     port = _find_free_port()
     args_dict = vars(args)
     procs: List[mp.Process] = []
-    for r, pair in enumerate(pairs):
-        p = mp.Process(target=_train_worker, args=(r, len(pairs), pair, port, train_rows, val_rows, args_dict))
-        p.start()
-        procs.append(p)
-    while any(p.is_alive() for p in procs):
+    try:
+        for r, pair in enumerate(pairs):
+            p = mp.Process(target=_train_worker, args=(r, len(pairs), pair, port, train_rows, val_rows, args_dict))
+            p.start()
+            procs.append(p)
+        while any(p.is_alive() for p in procs):
+            for p in procs:
+                if not p.is_alive() and p.exitcode not in (None, 0):
+                    _terminate_workers(procs)
+                    raise RuntimeError(f"SFT worker exited with code {p.exitcode}")
+            time.sleep(0.5)
         for p in procs:
-            if not p.is_alive() and p.exitcode not in (None, 0):
-                for q in procs:
-                    if q.is_alive():
-                        q.terminate()
-                for q in procs:
-                    q.join(timeout=5)
+            p.join()
+            if p.exitcode != 0:
+                _terminate_workers(procs)
                 raise RuntimeError(f"SFT worker exited with code {p.exitcode}")
-        time.sleep(0.5)
-    for p in procs:
-        p.join()
-        if p.exitcode != 0:
-            raise RuntimeError(f"SFT worker exited with code {p.exitcode}")
+    except BaseException:
+        _terminate_workers(procs)
+        raise
 
 
 if __name__ == "__main__":
