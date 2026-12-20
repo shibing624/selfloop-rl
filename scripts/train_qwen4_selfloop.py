@@ -50,6 +50,51 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
+def _check_rl_circuit_breaker(
+    history: List[Dict[str, float]],
+    *,
+    window: int,
+    min_rolling_acc: float,
+    min_end_think: float,
+    max_kl_ref: float,
+) -> Optional[str]:
+    if window <= 0 or len(history) < window:
+        return None
+    recent = history[-window:]
+    mean_acc = sum(x["acc"] for x in recent) / float(window)
+    mean_end = sum(x["end_think_rate"] for x in recent) / float(window)
+    mean_kl = sum(x["kl_ref"] for x in recent) / float(window)
+    if min_rolling_acc > 0.0 and mean_acc < min_rolling_acc:
+        return f"rolling_acc {mean_acc:.2f} < {min_rolling_acc:.2f} over last {window} steps"
+    if min_end_think > 0.0 and mean_end < min_end_think:
+        return f"rolling_end_think {mean_end:.2f} < {min_end_think:.2f} over last {window} steps"
+    if max_kl_ref > 0.0 and mean_kl > max_kl_ref:
+        return f"rolling_kl_ref {mean_kl:.5f} > {max_kl_ref:.5f} over last {window} steps"
+    return None
+
+
+def _load_cb_history(log_path: Path, window: int) -> List[Dict[str, float]]:
+    if window <= 0 or not log_path.exists():
+        return []
+    hist: List[Dict[str, float]] = []
+    for line in log_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "acc" in rec and "end_think_rate" in rec and "kl_ref" in rec:
+            hist.append(
+                {
+                    "acc": float(rec["acc"]),
+                    "end_think_rate": float(rec["end_think_rate"]),
+                    "kl_ref": float(rec["kl_ref"]),
+                }
+            )
+    return hist[-window:]
+
+
 def _chunked_resp_logprob_and_kl(
     lm_head: torch.nn.Linear,
     h_student: torch.Tensor,  # [1, L, D]
@@ -295,6 +340,21 @@ def _train_worker(
     init_step = int(args_dict["init_step"])
     for _ in range(init_step * p_per_rep):
         rng.randrange(len(prompts))
+    cb_window = int(args_dict["abort_rolling_window"])
+    cb_history = _load_cb_history(log_path, cb_window) if init_step > 0 else []
+    if rank == 0:
+        cb_min_acc = float(args_dict["abort_min_rolling_acc"])
+        cb_min_end = float(args_dict["abort_min_end_think"])
+        cb_max_kl = float(args_dict["abort_max_kl_ref"])
+        if cb_window > 0 and (cb_min_acc > 0.0 or cb_min_end > 0.0 or cb_max_kl > 0.0):
+            print(
+                f"[SelfLoop-RL] circuit_breaker ACTIVE window={cb_window} "
+                f"min_acc={cb_min_acc} min_end_think={cb_min_end} max_kl_ref={cb_max_kl} "
+                f"seeded={len(cb_history)}",
+                flush=True,
+            )
+        else:
+            print("[SelfLoop-RL] circuit_breaker DISABLED", flush=True)
 
     for step in range(init_step + 1, int(args_dict["total_steps"]) + 1):
         t0 = time.perf_counter()
@@ -594,18 +654,42 @@ def _train_worker(
             "kl_ref": round(metrics_vec[5].item() / tot_t, 5),
             "dcsd_kl": round(metrics_vec[6].item() / tot_t, 5),
             "grad_norm": round(gnorm, 4),
+            "zero_grad_step": not global_has_any,
             "wall_s": round(time.perf_counter() - t0, 2),
         }
+        cb_history.append(
+            {
+                "acc": float(rec["acc"]),
+                "end_think_rate": float(rec["end_think_rate"]),
+                "kl_ref": float(rec["kl_ref"]),
+            }
+        )
+        trip_reason = _check_rl_circuit_breaker(
+            cb_history,
+            window=int(args_dict["abort_rolling_window"]),
+            min_rolling_acc=float(args_dict["abort_min_rolling_acc"]),
+            min_end_think=float(args_dict["abort_min_end_think"]),
+            max_kl_ref=float(args_dict["abort_max_kl_ref"]),
+        )
         if rank == 0:
             with log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
             print(json.dumps(rec), flush=True)
-            if step % int(args_dict["save_every"]) == 0 or step == int(args_dict["total_steps"]):
+            if trip_reason is not None:
+                alert = {"step": step, "event": "CIRCUIT_BREAKER_TRIPPED", "reason": trip_reason}
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(alert) + "\n")
+                print(json.dumps(alert), flush=True)
+            elif step % int(args_dict["save_every"]) == 0 or step == int(args_dict["total_steps"]):
                 ckpt_p = out_dir / f"ckpt_step_{step:03d}.safetensors"
                 actor.save_alesha_v3_checkpoint(ckpt_p, step=step, extra_meta=rec)
 
         gc.collect()
         torch.cuda.empty_cache()
+        if trip_reason is not None:
+            if world_size > 1:
+                dist.destroy_process_group()
+            raise RuntimeError(f"RL circuit breaker tripped at step {step}: {trip_reason}")
 
     if world_size > 1:
         dist.destroy_process_group()
@@ -685,6 +769,10 @@ def main() -> None:
     ap.add_argument("--unclosed_correct_reward", type=float, default=0.25)
     ap.add_argument("--adv_norm", default="std", choices=["none", "std"])
     ap.add_argument("--save_every", type=int, default=10)
+    ap.add_argument("--abort_rolling_window", type=int, default=10)
+    ap.add_argument("--abort_min_rolling_acc", type=float, default=35.0)
+    ap.add_argument("--abort_min_end_think", type=float, default=50.0)
+    ap.add_argument("--abort_max_kl_ref", type=float, default=0.12)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 

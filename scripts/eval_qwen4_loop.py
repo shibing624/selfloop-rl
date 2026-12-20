@@ -54,13 +54,18 @@ def _bootstrap_ci(flags: List[bool], n_resamples: int = 1000, seed: int = 42) ->
     return round(lo, 2), round(hi, 2)
 
 
-def _parse_arms(spec: str) -> List[Tuple[str, int, float, str]]:
+def _parse_arms(spec: str, *, require_explicit_mode: bool = True) -> List[Tuple[str, int, float, str]]:
     arms: List[Tuple[str, int, float, str]] = []
     for part in spec.split(","):
         part = part.strip()
         if not part:
             continue
         bits = part.split(":")
+        if len(bits) in (2, 3) and require_explicit_mode:
+            raise ValueError(
+                f"Arm spec {part!r} missing explicit 4th mode field (normal|control|anchor_only) "
+                "with --require_explicit_mode"
+            )
         if len(bits) == 2:
             arms.append((bits[0], int(bits[1]), 0.0, "normal"))
         elif len(bits) == 3:
@@ -72,7 +77,23 @@ def _parse_arms(spec: str) -> List[Tuple[str, int, float, str]]:
             arms.append((bits[0], int(bits[1]), float(bits[2]), mode))
         else:
             raise ValueError(f"Invalid arm spec {part!r}; expected name:passes[:cd_omega[:mode]]")
+    if not arms:
+        raise ValueError(f"Empty --arms specification: {spec!r}")
     return arms
+
+
+def _terminate_workers(procs: List[mp.Process], timeout_s: float = 5.0) -> None:
+    for q in procs:
+        if q.is_alive():
+            q.terminate()
+    deadline = time.monotonic() + timeout_s
+    for q in procs:
+        q.join(timeout=max(0.0, deadline - time.monotonic()))
+    for q in procs:
+        if q.is_alive():
+            q.kill()
+    for q in procs:
+        q.join(timeout=2.0)
 
 
 def _worker_fn(
@@ -129,6 +150,7 @@ def _worker_fn(
         actor = LoopedQwen4Moe(pipe, lcfg)
 
     gen = BatchedLoopedQwen4MoeGenerator(actor, pad_token_id=pad_id, eos_token_ids=eos_ids)
+    adapter_diag = actor.gate_diagnostics()
 
     shard = items[worker_idx::n_workers]
     task = str(args_dict["task"])
@@ -145,6 +167,17 @@ def _worker_fn(
     bsz = int(args_dict["batch_size"])
     n_samples = max(1, int(args_dict["n_samples"]))
     for arm_name, num_passes, cd_omega, arm_mode in arms:
+        is_ctrl = arm_mode == "control"
+        is_anchor_only = arm_mode == "anchor_only"
+        lora_active = is_ctrl or num_passes > 1
+        if worker_idx == 0:
+            print(
+                f"[eval:start] arm={arm_name} T={num_passes} mode={arm_mode} "
+                f"control_t1={is_ctrl} anchor_only={is_anchor_only} lora_active={lora_active} "
+                f"ckpt_lora_b_rms={adapter_diag['mean_lora_b_rms']} "
+                f"ckpt_mean_abs_tanh_gs={adapter_diag['mean_abs_tanh_gs']}",
+                flush=True,
+            )
         t0 = time.perf_counter()
         records: List[Dict[str, Any]] = []
         for b0 in range(0, len(shard), bsz):
@@ -155,8 +188,8 @@ def _worker_fn(
                     sub_pids,
                     num_passes=num_passes,
                     loop_cd_omega=cd_omega,
-                    control_t1=(arm_mode == "control"),
-                    anchor_only=(arm_mode == "anchor_only"),
+                    control_t1=is_ctrl,
+                    anchor_only=is_anchor_only,
                     max_new_tokens=args_dict["max_new_tokens"],
                     temperature=args_dict["temperature"],
                     top_p=args_dict["top_p"],
@@ -187,7 +220,19 @@ def _worker_fn(
                 )
 
         out_p = Path(shard_dir) / f"{arm_name}_rank{worker_idx}.json"
-        out_p.write_text(json.dumps({"wall_s": time.perf_counter() - t0, "records": records}), encoding="utf-8")
+        out_p.write_text(
+            json.dumps(
+                {
+                    "wall_s": time.perf_counter() - t0,
+                    "control_t1": is_ctrl,
+                    "anchor_only": is_anchor_only,
+                    "lora_active": lora_active,
+                    "checkpoint_adapter_diagnostics": adapter_diag,
+                    "records": records,
+                }
+            ),
+            encoding="utf-8",
+        )
 
 
 def _summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -228,7 +273,9 @@ def main() -> None:
     ap.add_argument("--eval_jsonl", required=True)
     ap.add_argument("--out_json", required=True)
     ap.add_argument("--task", default="auto", choices=["auto", "math", "code", "mcq"])
-    ap.add_argument("--arms", default="t1:1:0.0,t3:3:0.0,t5:5:0.0")
+    ap.add_argument("--arms", default="t1:1:0.0:normal,t3:3:0.0:normal,t5:5:0.0:normal")
+    ap.add_argument("--require_explicit_mode", action="store_true", default=True)
+    ap.add_argument("--allow_implicit_mode", dest="require_explicit_mode", action="store_false")
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     ap.add_argument("--gpus_per_replica", type=int, default=2, choices=[1, 2])
     ap.add_argument("--split_layer", type=int, default=20)
@@ -262,15 +309,15 @@ def main() -> None:
         items = items[args.item_start : end_i]
     if args.limit > 0:
         items = items[: args.limit]
-    arms = _parse_arms(args.arms)
+    arms = _parse_arms(args.arms, require_explicit_mode=bool(args.require_explicit_mode))
 
     out_path = Path(args.out_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     shard_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.stem}_shards_", dir=str(out_path.parent)))
 
     args_dict = vars(args)
+    procs: List[mp.Process] = []
     try:
-        procs: List[mp.Process] = []
         for idx, pair in enumerate(pairs):
             p = mp.Process(
                 target=_worker_fn,
@@ -278,9 +325,16 @@ def main() -> None:
             )
             p.start()
             procs.append(p)
+        while any(p.is_alive() for p in procs):
+            for p in procs:
+                if not p.is_alive() and p.exitcode not in (None, 0):
+                    _terminate_workers(procs)
+                    raise RuntimeError(f"Worker exited with code {p.exitcode}")
+            time.sleep(0.5)
         for p in procs:
             p.join()
             if p.exitcode != 0:
+                _terminate_workers(procs)
                 raise RuntimeError(f"Worker exited with code {p.exitcode}")
 
         report: Dict[str, Any] = {
@@ -308,8 +362,16 @@ def main() -> None:
             summary["num_passes"] = num_passes
             summary["cd_omega"] = cd_omega
             summary["mode"] = arm_mode
+            summary["control_t1"] = bool(by_rank[0]["control_t1"])
+            summary["anchor_only"] = bool(by_rank[0]["anchor_only"])
+            summary["lora_active"] = bool(by_rank[0]["lora_active"])
             summary["wall_s"] = round(max(x["wall_s"] for x in by_rank), 1)
+            if "checkpoint_adapter_diagnostics" not in report:
+                report["checkpoint_adapter_diagnostics"] = by_rank[0]["checkpoint_adapter_diagnostics"]
             report["arms"][arm_name] = summary
+    except BaseException:
+        _terminate_workers(procs)
+        raise
     finally:
         shutil.rmtree(shard_dir, ignore_errors=True)
 

@@ -52,6 +52,22 @@ def _cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: f
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
 
+def _effective_anchor_dropout(
+    step: int,
+    freeze_lora_steps: int,
+    target_dropout: float,
+    ramp_steps: int,
+    is_ctrl: bool,
+) -> float:
+    if is_ctrl or target_dropout <= 0.0 or (freeze_lora_steps > 0 and step <= freeze_lora_steps):
+        return 0.0
+    if ramp_steps <= 0:
+        return float(target_dropout)
+    elapsed = step - freeze_lora_steps if freeze_lora_steps > 0 else step
+    scale = min(1.0, max(0.0, float(elapsed) / float(ramp_steps)))
+    return float(target_dropout) * scale
+
+
 def compute_think_token_mask(
     input_ids: torch.Tensor,
     think_start_id: int,
@@ -348,14 +364,18 @@ def _train_worker(
             mb_batch.append((ids_t, attn, labels, think_mask, ce_weights, math.sqrt(float(n_sup))))
 
         denom_sqrt = max(1e-6, sum(item[5] for item in mb_batch))
+        eff_anchor_drop = _effective_anchor_dropout(
+            step=step,
+            freeze_lora_steps=freeze_lora_steps,
+            target_dropout=float(args_dict["anchor_dropout"]),
+            ramp_steps=int(args_dict["anchor_dropout_ramp_steps"]),
+            is_ctrl=is_ctrl,
+        )
         for ids_t, attn, labels, think_mask, ce_weights, w_sqrt in mb_batch:
             mb_scale = w_sqrt / denom_sqrt
             anchor_h, cmm, cm, pe0, pe1 = actor.produce_boundary_anchor(ids_t, attention_mask=attn)
             force_carry_mb = bool(
-                (not lora_frozen)
-                and (not is_ctrl)
-                and float(args_dict["anchor_dropout"]) > 0.0
-                and row_rng.random() < float(args_dict["anchor_dropout"])
+                eff_anchor_drop > 0.0 and row_rng.random() < eff_anchor_drop
             )
             want_prog_d1 = bool((not is_ctrl) and chosen_T >= 2 and float(args_dict["prog_w_d1"]) > 0.0)
             want_prog_prev = bool((not is_ctrl) and chosen_T >= 3 and float(args_dict["prog_w_prev"]) > 0.0)
@@ -429,6 +449,7 @@ def _train_worker(
             "step": step,
             "T": chosen_T,
             "lora_frozen": lora_frozen,
+            "anchor_dropout": round(eff_anchor_drop, 4),
             "loss": round(metrics_vec[0].item() / denom_r, 5),
             "ce": round(metrics_vec[1].item() / denom_r, 5),
             "kl": round(metrics_vec[2].item() / denom_r, 5),
@@ -560,6 +581,7 @@ def main() -> None:
     ap.add_argument("--scale_lora_by_out_dim", action="store_true", default=True)
     ap.add_argument("--no_scale_lora_by_out_dim", dest="scale_lora_by_out_dim", action="store_false")
     ap.add_argument("--anchor_dropout", type=float, default=0.25)
+    ap.add_argument("--anchor_dropout_ramp_steps", type=int, default=80)
     ap.add_argument("--lam_kl", type=float, default=0.15)
     ap.add_argument("--lam_stop", type=float, default=0.10)
     ap.add_argument("--prog_w_d1", type=float, default=0.25)

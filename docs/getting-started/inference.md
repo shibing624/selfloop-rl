@@ -70,7 +70,7 @@ python scripts/eval_qwen4_loop.py \
   --ckpt shibing624/SelfLoop-Qwen4-35B-A3B:ckpt_step_040.safetensors \
   --eval_jsonl data/eval_240.jsonl \
   --out_json results/qwen4_selfloop_eval240.json \
-  --arms t1:1:0.0,t3:3:0.0,t5:5:0.0 \
+  --arms t1:1:0.0:normal,t3:3:0.0:normal,t5:5:0.0:normal \
   --max_new_tokens 4096 \
   --gpus 0,1,2,3,4,5,6,7 \
   --gpus_per_replica 1
@@ -84,7 +84,7 @@ python scripts/eval_qwen4_loop.py \
   --ckpt shibing624/SelfLoop-Qwen4-35B-A3B:ckpt_step_040.safetensors \
   --eval_jsonl data/aime_60.jsonl \
   --out_json results/qwen4_selfloop_aime8k.json \
-  --arms t3:3:0.0,t5:5:0.0 \
+  --arms t3:3:0.0:normal,t5:5:0.0:normal \
   --max_new_tokens 8192 \
   --max_seq_len 10240 \
   --gpus 0,1,2,3,4,5,6,7 \

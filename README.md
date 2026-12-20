@@ -154,7 +154,7 @@ python scripts/eval_qwen4_loop.py \
   --ckpt shibing624/SelfLoop-Qwen4-35B-A3B:ckpt_step_040.safetensors \
   --eval_jsonl data/eval_240.jsonl \
   --out_json results/qwen4_selfloop_eval.json \
-  --arms t1:1:0.0,t3:3:0.0,t5:5:0.0 \
+  --arms t1:1:0.0:normal,t3:3:0.0:normal,t5:5:0.0:normal \
   --gpus 0,1,2,3,4,5,6,7 --gpus_per_replica 1
 ```
 
