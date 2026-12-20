@@ -103,7 +103,8 @@ def _chunked_resp_logprob_and_kl(
     h_teacher: Optional[torch.Tensor] = None,
     chunk_size: int = 512,
     kl_clamp_max: float = 10.0,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    return_entropy: bool = False,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     h_s = h_student[:, resp_start - 1 : -1, :]
     tgt = full_ids[:, resp_start:]
     L = tgt.shape[1]
@@ -111,11 +112,16 @@ def _chunked_resp_logprob_and_kl(
 
     lp_parts: List[torch.Tensor] = []
     kl_parts: List[torch.Tensor] = []
-    for s0 in range(0, L, chunk_size):
-        s1 = min(s0 + chunk_size, L)
+    ent_parts: List[torch.Tensor] = []
+    eff_chunk = max(1, chunk_size // 2) if return_entropy else chunk_size
+    for s0 in range(0, L, eff_chunk):
+        s1 = min(s0 + eff_chunk, L)
         lg_s = lm_head(h_s[:, s0:s1, :]).float()
         logp_s = F.log_softmax(lg_s, dim=-1)
         lp_parts.append(logp_s.gather(-1, tgt[:, s0:s1].unsqueeze(-1)).squeeze(-1))
+        if return_entropy:
+            probs_s = logp_s.exp()
+            ent_parts.append(-(probs_s * logp_s).sum(dim=-1).detach())
         if h_t is not None:
             with torch.no_grad():
                 lg_t = lm_head(h_t[:, s0:s1, :]).float()
@@ -124,7 +130,144 @@ def _chunked_resp_logprob_and_kl(
 
     logp = torch.cat(lp_parts, dim=1)
     kl = torch.cat(kl_parts, dim=1) if kl_parts else None
-    return logp, kl
+    ent = torch.cat(ent_parts, dim=1) if ent_parts else None
+    return logp, kl, ent
+
+
+def _compute_aes_token_advantages(
+    base_adv: float,
+    entropy: torch.Tensor,  # [1, L]
+    *,
+    is_correct: bool,
+    t_ref: int,
+    beta_aes: float,
+    q_quantile: float = 0.90,
+    think_end_pos: Optional[int] = None,
+) -> torch.Tensor:
+    """Adaptive Entropy-Sparing (arXiv:2611.11901) per-token advantages.
+
+    Applies a negative advantage offset solely to high-entropy tokens in the suffix
+    ``t_ref <= t < think_end_pos`` of correct trajectories longer than ``t_ref``
+    (the shortest correct ``<think>`` trace in the same prompt group), never
+    penalizing answer tokens after ``</think>``.
+    """
+    adv_tok = torch.full_like(entropy, float(base_adv), dtype=torch.float32)
+    seq_len = int(entropy.shape[1])
+    hi = seq_len if think_end_pos is None else min(seq_len, max(0, int(think_end_pos)))
+    if beta_aes <= 0.0 or (not is_correct) or t_ref <= 0 or hi <= t_ref:
+        return adv_tok
+    suffix_h = entropy[:, t_ref:hi].float()
+    if suffix_h.numel() == 0:
+        return adv_tok
+    thresh = torch.quantile(suffix_h.reshape(-1), min(max(float(q_quantile), 0.0), 1.0))
+    high_ent_mask = suffix_h >= thresh
+    eta_excess = min(1.0, float(hi - t_ref) / float(max(1, t_ref)))
+    adv_tok[:, t_ref:hi] = adv_tok[:, t_ref:hi] - (float(beta_aes) * eta_excess) * high_ent_mask.float()
+    return adv_tok
+
+
+def _compute_depth_loss_weights(
+    items: List[Dict[str, Any]],
+    *,
+    max_weight: float = 3.0,
+    global_tok_by_depth: Optional[Dict[int, float]] = None,
+) -> List[float]:
+    """Balance policy-gradient loss equally across unique rollout depths ``num_passes``.
+
+    When ``global_tok_by_depth`` is provided (all-reduced across replicas), weighting is
+    consistent across ranks. Clamped weights are renormalized so the weighted token mass
+    equals the unweighted token mass (preserving overall loss scale).
+    """
+    if not items:
+        return []
+    if global_tok_by_depth is not None:
+        tok_by_depth = {int(k): float(v) for k, v in global_tok_by_depth.items() if float(v) > 0.0}
+        total_toks = sum(tok_by_depth.values())
+    else:
+        tok_by_depth = {}
+        total_toks = 0.0
+        for it in items:
+            d = int(it["num_passes"])
+            n_tok = float(it["old_logp"].shape[1])
+            tok_by_depth[d] = tok_by_depth.get(d, 0.0) + n_tok
+            total_toks += n_tok
+    n_depths = len(tok_by_depth)
+    if n_depths <= 1 or total_toks <= 0.0:
+        return [1.0] * len(items)
+    clamped_by_d: Dict[int, float] = {}
+    eff_mass = 0.0
+    for d, dt in tok_by_depth.items():
+        raw_w = total_toks / (float(n_depths) * max(1.0, dt))
+        cw = min(float(max_weight), max(0.0, raw_w))
+        clamped_by_d[d] = cw
+        eff_mass += cw * dt
+    renorm = (total_toks / eff_mass) if eff_mass > 0.0 else 1.0
+    weights: List[float] = []
+    for it in items:
+        d = int(it["num_passes"])
+        weights.append(clamped_by_d.get(d, 1.0) * renorm)
+    return weights
+
+
+class OnlineFDRSampler:
+    """Online frontier-difficulty resampler weighting prompts near ``p ~= 0.50``."""
+
+    def __init__(self, n_prompts: int, *, cooldown_steps: int = 3, anchor_easy_weight: float = 0.20) -> None:
+        self.n_prompts = int(n_prompts)
+        self.cooldown_steps = int(cooldown_steps)
+        self.anchor_easy_weight = float(anchor_easy_weight)
+        self.n_seen = [0] * self.n_prompts
+        self.n_corr = [0] * self.n_prompts
+        self.n_tot = [0] * self.n_prompts
+        self.zero_until_step = [0] * self.n_prompts
+
+    def weight(self, idx: int, step: int) -> float:
+        seen = self.n_seen[idx]
+        if seen == 0:
+            return 2.0
+        if step < self.zero_until_step[idx]:
+            return 0.15
+        p = float(self.n_corr[idx]) / float(max(1, self.n_tot[idx]))
+        if p >= 0.85:
+            return self.anchor_easy_weight
+        if p <= 0.0 and seen >= 2:
+            return 0.5
+        # Peak weight 4.0 at p=0.50, linearly tapering toward 1.5 at edges
+        return max(1.5, 4.0 - 5.0 * abs(p - 0.50))
+
+    def sample(self, rng: random.Random, k: int, step: int) -> List[int]:
+        ws = [self.weight(i, step) for i in range(self.n_prompts)]
+        return rng.choices(range(self.n_prompts), weights=ws, k=k)
+
+    def update(self, idx: int, n_correct: int, n_total: int, step: int) -> None:
+        if int(n_total) <= 0:
+            return
+        self.n_seen[idx] += 1
+        self.n_corr[idx] += int(n_correct)
+        self.n_tot[idx] += int(n_total)
+        if n_correct == 0 and self.n_seen[idx] >= 2 and step >= self.zero_until_step[idx]:
+            self.zero_until_step[idx] = step + self.cooldown_steps
+        elif n_correct > 0:
+            self.zero_until_step[idx] = 0
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "n_prompts": self.n_prompts,
+            "cooldown_steps": self.cooldown_steps,
+            "anchor_easy_weight": self.anchor_easy_weight,
+            "n_seen": list(self.n_seen),
+            "n_corr": list(self.n_corr),
+            "n_tot": list(self.n_tot),
+            "zero_until_step": list(self.zero_until_step),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if int(state.get("n_prompts", -1)) != self.n_prompts:
+            return
+        self.n_seen = [int(x) for x in state["n_seen"]]
+        self.n_corr = [int(x) for x in state["n_corr"]]
+        self.n_tot = [int(x) for x in state["n_tot"]]
+        self.zero_until_step = [int(x) for x in state["zero_until_step"]]
 
 
 def _load_canonical_ref_state(ckpt_spec: str, actor: Any) -> Dict[str, torch.Tensor]:
@@ -332,12 +475,24 @@ def _train_worker(
     p_per_rep = int(args_dict["prompts_per_replica"])
     max_seq_len = int(args_dict["max_seq_len"])
     head_dev = actor.lm_head.weight.device
+    aes_beta = float(args_dict["aes_beta"])
+    aes_q = float(args_dict["aes_quantile"])
+    loss_per_depth = bool(args_dict["loss_per_depth"])
+    use_fdr = bool(args_dict["use_fdr"])
+    fdr_sampler = (
+        OnlineFDRSampler(len(prompts), anchor_easy_weight=float(args_dict["fdr_easy_weight"]))
+        if use_fdr
+        else None
+    )
+    fdr_state_path = out_dir / "fdr_state.json"
 
     rng = random.Random(int(args_dict["seed"]) + rank * 131)
     mix_rng = random.Random(int(args_dict["seed"]) + rank * 7919 + 3)
     log_path = out_dir / "train_metrics.jsonl"
 
     init_step = int(args_dict["init_step"])
+    if fdr_sampler is not None and init_step > 0 and fdr_state_path.exists():
+        fdr_sampler.load_state_dict(json.loads(fdr_state_path.read_text(encoding="utf-8")))
     for _ in range(init_step * p_per_rep):
         rng.randrange(len(prompts))
     cb_window = int(args_dict["abort_rolling_window"])
@@ -358,7 +513,11 @@ def _train_worker(
 
     for step in range(init_step + 1, int(args_dict["total_steps"]) + 1):
         t0 = time.perf_counter()
-        batch_items = [prompts[rng.randrange(len(prompts))] for _ in range(p_per_rep)]
+        if fdr_sampler is not None:
+            batch_indices = fdr_sampler.sample(rng, p_per_rep, step)
+        else:
+            batch_indices = [rng.randrange(len(prompts)) for _ in range(p_per_rep)]
+        batch_items = [prompts[idx] for idx in batch_indices]
 
         prompt_ids_list: List[List[int]] = []
         group_passes: List[int] = []
@@ -430,10 +589,14 @@ def _train_worker(
         grade_cursor = 0
         for p_idx, (it, p_ids, g_t) in enumerate(zip(batch_items, prompt_ids_list, group_passes)):
             group = []
+            grp_corr = 0
+            grp_tot = 0
             for smp, txt in all_decoded[p_idx]:
                 score, _ = graded_all[grade_cursor]
                 grade_cursor += 1
                 ok = score > 0.5
+                grp_corr += int(ok)
+                grp_tot += 1
                 stats = compute_think_stats(smp.token_ids, txt, end_think_id)
                 local_total += 1
                 local_corr += int(ok)
@@ -444,6 +607,14 @@ def _train_worker(
                     row_extra["target_think_tokens"] = int(it["target_think_tokens"])
                 if "len_ramp_tokens" in it and isinstance(it["len_ramp_tokens"], (int, float)):
                     row_extra["len_ramp_tokens"] = int(it["len_ramp_tokens"])
+                if (
+                    isinstance(it.get("passed_tests"), (int, float))
+                    and not isinstance(it.get("passed_tests"), bool)
+                    and isinstance(it.get("total_tests"), (int, float))
+                    and not isinstance(it.get("total_tests"), bool)
+                ):
+                    row_extra["passed_tests"] = int(it["passed_tests"])
+                    row_extra["total_tests"] = int(it["total_tests"])
                 group.append(
                     {
                         "correct": float(score),
@@ -456,6 +627,10 @@ def _train_worker(
                         "prompt_ids": p_ids,
                     }
                 )
+            if fdr_sampler is not None:
+                fdr_sampler.update(batch_indices[p_idx], grp_corr, grp_tot, step)
+            corr_closed_lens = [int(x["think_tokens"]) for x in group if x["correct"] > 0.5 and x["has_end_think"]]
+            grp_t_ref = min(corr_closed_lens) if corr_closed_lens else 0
             scored = compute_selfloop_rewards(
                 group,
                 is_short=args_dict["is_short"],
@@ -468,6 +643,8 @@ def _train_worker(
                 unclosed_correct_reward=args_dict["unclosed_correct_reward"],
                 adv_norm=args_dict["adv_norm"],
                 use_adaptive_length=bool(args_dict["adaptive_length"]),
+                length_mode=str(args_dict["length_mode"]),
+                use_spr=bool(args_dict["use_spr"]),
             )
             for r in scored:
                 if len(r["prompt_ids"]) >= max_seq_len - 1:
@@ -475,7 +652,14 @@ def _train_worker(
                 full = (r["prompt_ids"] + list(r["token_ids"]))[:max_seq_len]
                 if len(full) <= len(r["prompt_ids"]) + 1:
                     continue
-                if abs(r["advantage"]) < 1e-4 and (
+                keep_for_aes = bool(
+                    aes_beta > 0.0
+                    and r["correct"] > 0.5
+                    and r["has_end_think"]
+                    and grp_t_ref > 0
+                    and int(r["think_tokens"]) > grp_t_ref
+                )
+                if abs(r["advantage"]) < 1e-4 and (not keep_for_aes) and (
                     skip_zero_adv_dcsd or not (distill_w > 0.0 and ut_t > g_t and r["correct"] > 0.5)
                 ):
                     continue
@@ -486,6 +670,8 @@ def _train_worker(
                         "adv": float(r["advantage"]),
                         "correct": float(r["correct"]),
                         "num_passes": int(g_t),
+                        "t_ref": int(grp_t_ref),
+                        "think_tokens": int(r["think_tokens"]),
                     }
                 )
 
@@ -501,14 +687,30 @@ def _train_worker(
                 out_old = actor.forward_from_anchor(
                     anchor_h, cmm, cm, pe0, pe1, num_passes=row_t, control_t1=is_ctrl
                 )
-                old_logp, _ = _chunked_resp_logprob_and_kl(
-                    actor.lm_head, out_old.last_hidden_state, ids_t.to(head_dev), row["resp_start"]
+                old_logp, _, old_ent = _chunked_resp_logprob_and_kl(
+                    actor.lm_head,
+                    out_old.last_hidden_state,
+                    ids_t.to(head_dev),
+                    row["resp_start"],
+                    return_entropy=(aes_beta > 0.0),
                 )
+                if aes_beta > 0.0 and old_ent is not None:
+                    adv_tok = _compute_aes_token_advantages(
+                        row["adv"],
+                        old_ent,
+                        is_correct=(row["correct"] > 0.5),
+                        t_ref=int(row["t_ref"]),
+                        beta_aes=aes_beta,
+                        q_quantile=aes_q,
+                        think_end_pos=int(row["think_tokens"]),
+                    )
+                else:
+                    adv_tok = None
                 h_teacher = None
                 if distill_w > 0.0 and ut_t > row_t and row["correct"] > 0.5 and not is_ctrl:
                     out_t = actor.forward_from_anchor(anchor_h, cmm, cm, pe0, pe1, num_passes=ut_t)
                     if cond_dcsd:
-                        t_logp, _ = _chunked_resp_logprob_and_kl(
+                        t_logp, _, _ = _chunked_resp_logprob_and_kl(
                             actor.lm_head, out_t.last_hidden_state, ids_t.to(head_dev), row["resp_start"]
                         )
                         if float(t_logp.mean().item()) > float(old_logp.mean().item()):
@@ -520,6 +722,7 @@ def _train_worker(
                         "ids_head": ids_t.to(head_dev),
                         "resp_start": row["resp_start"],
                         "adv": row["adv"],
+                        "adv_tok": adv_tok,
                         "num_passes": row_t,
                         "anchor_h": anchor_h,
                         "cmm": cmm,
@@ -545,7 +748,7 @@ def _train_worker(
                             num_passes=item["num_passes"],
                             control_t1=is_ctrl,
                         )
-                        r_logp, _ = _chunked_resp_logprob_and_kl(
+                        r_logp, _, _ = _chunked_resp_logprob_and_kl(
                             actor.lm_head, out_ref.last_hidden_state, item["ids_head"], item["resp_start"]
                         )
                         item["ref_logp"] = r_logp.detach()
@@ -569,12 +772,26 @@ def _train_worker(
         kl_sum = 0.0
         dist_sum = 0.0
         gnorm = 0.0
+        if loss_per_depth:
+            known_depths = sorted({ut_s, mix_val} if mix_prob > 0.0 else {ut_s})
+            tok_vec = torch.zeros(len(known_depths), dtype=torch.float64)
+            d_to_i = {d: i for i, d in enumerate(known_depths)}
+            for item in prepared:
+                d_key = int(item["num_passes"])
+                if d_key in d_to_i:
+                    tok_vec[d_to_i[d_key]] += float(item["old_logp"].shape[1])
+            if world_size > 1:
+                dist.all_reduce(tok_vec, op=dist.ReduceOp.SUM)
+            g_tok_by_d = {d: float(tok_vec[i].item()) for i, d in enumerate(known_depths)}
+            depth_weights = _compute_depth_loss_weights(prepared, global_tok_by_depth=g_tok_by_d)
+        else:
+            depth_weights = [1.0] * len(prepared)
         for _ppo_ep in range(ppo_epochs):
             opt.zero_grad(set_to_none=True)
             ep_pg = 0.0
             ep_kl = 0.0
             ep_dist = 0.0
-            for item in prepared:
+            for item, d_weight in zip(prepared, depth_weights):
                 out_new = actor.forward_from_anchor(
                     item["anchor_h"],
                     item["cmm"],
@@ -584,7 +801,7 @@ def _train_worker(
                     num_passes=item["num_passes"],
                     control_t1=is_ctrl,
                 )
-                new_logp, dcsd_kl = _chunked_resp_logprob_and_kl(
+                new_logp, dcsd_kl, _ = _chunked_resp_logprob_and_kl(
                     actor.lm_head,
                     out_new.last_hidden_state,
                     item["ids_head"],
@@ -592,11 +809,11 @@ def _train_worker(
                     h_teacher=item["h_teacher"],
                 )
                 ratio = torch.exp((new_logp - item["old_logp"]).clamp(-5.0, 5.0))
-                adv = item["adv"]
+                adv = item["adv_tok"].to(new_logp.device) if item["adv_tok"] is not None else item["adv"]
                 surr1 = ratio * adv
                 surr2 = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high) * adv
                 pg_tok = -torch.min(surr1, surr2)
-                loss_tok = pg_tok
+                loss_tok = pg_tok * d_weight
 
                 if beta_kl > 0.0:
                     log_r = torch.clamp(item["ref_logp"] - new_logp, -10.0, 10.0)
@@ -683,6 +900,8 @@ def _train_worker(
             elif step % int(args_dict["save_every"]) == 0 or step == int(args_dict["total_steps"]):
                 ckpt_p = out_dir / f"ckpt_step_{step:03d}.safetensors"
                 actor.save_alesha_v3_checkpoint(ckpt_p, step=step, extra_meta=rec)
+                if fdr_sampler is not None:
+                    fdr_state_path.write_text(json.dumps(fdr_sampler.state_dict()), encoding="utf-8")
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -760,6 +979,13 @@ def main() -> None:
     ap.add_argument("--is_short", action="store_true", default=True)
     ap.add_argument("--no_short", dest="is_short", action="store_false")
     ap.add_argument("--adaptive_length", action="store_true", default=False)
+    ap.add_argument("--length_mode", default="legacy", choices=["legacy", "free_zone"])
+    ap.add_argument("--use_spr", action="store_true", default=False)
+    ap.add_argument("--aes_beta", type=float, default=0.0)
+    ap.add_argument("--aes_quantile", type=float, default=0.90)
+    ap.add_argument("--loss_per_depth", action="store_true", default=False)
+    ap.add_argument("--use_fdr", action="store_true", default=False)
+    ap.add_argument("--fdr_easy_weight", type=float, default=0.20)
     ap.add_argument("--target_think_tokens", type=int, default=700)
     ap.add_argument("--len_ramp_tokens", type=int, default=2000)
     ap.add_argument("--len_alpha", type=float, default=0.35)

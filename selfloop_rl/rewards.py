@@ -940,16 +940,27 @@ def compute_selfloop_rewards(
     unclosed_correct_reward: float = 0.25,
     adv_norm: str = "std",
     use_adaptive_length: bool = False,
+    length_mode: str = "legacy",
+    use_spr: bool = False,
+    spr_max_reward: float = 0.20,
+    spr_beta: float = 1.0,
 ) -> list[dict[str, Any]]:
     """Compute SelfLoop-RL rewards and group-relative advantages for one prompt rollout group.
 
     Each item in ``group`` must provide ``correct`` (float/bool), ``think_tokens`` (int),
     and ``has_end_think`` (bool).
     """
-    corr_lens = [x["think_tokens"] for x in group if float(x["correct"]) > 0.5 and x["has_end_think"]]
-    mu_l = sum(corr_lens) / len(corr_lens) if corr_lens else 0.0
-    var_l = sum((l - mu_l) ** 2 for l in corr_lens) / len(corr_lens) if len(corr_lens) >= 2 else 0.0
-    std_l = math.sqrt(var_l)
+    if length_mode not in ("legacy", "free_zone"):
+        raise ValueError(f"Unsupported length_mode={length_mode!r}; expected 'legacy' or 'free_zone'")
+    if length_mode == "legacy" and is_short:
+        corr_lens = [x["think_tokens"] for x in group if float(x["correct"]) > 0.5 and x["has_end_think"]]
+        mu_l = sum(corr_lens) / len(corr_lens) if corr_lens else 0.0
+        var_l = sum((l - mu_l) ** 2 for l in corr_lens) / len(corr_lens) if len(corr_lens) >= 2 else 0.0
+        std_l = math.sqrt(var_l)
+    else:
+        corr_lens = []
+        mu_l = 0.0
+        std_l = 0.0
 
     out: list[dict[str, Any]] = []
     for x in group:
@@ -958,8 +969,32 @@ def compute_selfloop_rewards(
             r_val = corr
         elif corr < 0.5:
             r_val = 0.0
+            if use_spr and "passed_tests" in x and "total_tests" in x:
+                total_t = int(x["total_tests"])
+                passed_t = max(0, min(total_t, int(x["passed_tests"])))
+                if total_t > 0 and passed_t > 0:
+                    cap = min(
+                        float(spr_max_reward),
+                        max(0.0, float(unclosed_correct_reward) - 0.05),
+                        max(0.0, float(min_correct_reward) - 0.1),
+                    )
+                    frac = float(passed_t) / float(passed_t + max(0, total_t - passed_t) * max(0.0, float(spr_beta)))
+                    r_val = cap * frac
         elif not x["has_end_think"]:
             r_val = float(unclosed_correct_reward)
+        elif length_mode == "free_zone":
+            item_target, item_ramp = resolve_length_schedule(
+                x, target_think_tokens, len_ramp_tokens, use_adaptive_length=use_adaptive_length
+            )
+            excess = max(0.0, float(x["think_tokens"] - item_target))
+            if excess <= 0.0:
+                r_val = 1.0
+            else:
+                ramp = float(item_ramp if item_ramp > 0 else max(1, item_target))
+                frac = min(1.0, excess / ramp)
+                floor = min(1.0, float(min_correct_reward))
+                # Cosine decay from 1.0 -> floor outside the free zone
+                r_val = floor + 0.5 * (1.0 - floor) * (1.0 + math.cos(math.pi * frac))
         else:
             item_target, item_ramp = resolve_length_schedule(
                 x, target_think_tokens, len_ramp_tokens, use_adaptive_length=use_adaptive_length
