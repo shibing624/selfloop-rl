@@ -1,0 +1,12 @@
+{"step": 1, "acc": 0.0, "avg_think_toks": 4096.0, "end_think_rate": 0.0, "pg_loss": 0.0, "kl_ref": 0.0, "dcsd_kl": 0.0, "grad_norm": 0.0, "wall_s": 1485.73}
+{"step": 2, "acc": 50.0, "avg_think_toks": 747.2, "end_think_rate": 100.0, "pg_loss": -0.22351, "kl_ref": 0.00267, "dcsd_kl": 0.0, "grad_norm": 0.3571, "wall_s": 1520.58}
+{"step": 3, "acc": 100.0, "avg_think_toks": 452.4, "end_think_rate": 100.0, "pg_loss": 0.30457, "kl_ref": 0.00836, "dcsd_kl": 0.0, "grad_norm": 0.9187, "wall_s": 484.02}
+{"step": 4, "acc": 33.33, "avg_think_toks": 4096.0, "end_think_rate": 0.0, "pg_loss": -0.00018, "kl_ref": 0.00408, "dcsd_kl": 0.0, "grad_norm": 0.1483, "wall_s": 1217.32}
+{"step": 5, "acc": 100.0, "avg_think_toks": 44.7, "end_think_rate": 100.0, "pg_loss": 0.0777, "kl_ref": 0.00558, "dcsd_kl": 0.0, "grad_norm": 0.4697, "wall_s": 205.39}
+{"step": 6, "acc": 83.33, "avg_think_toks": 1936.2, "end_think_rate": 66.7, "pg_loss": 0.11934, "kl_ref": 0.00318, "dcsd_kl": 0.0, "grad_norm": 0.1643, "wall_s": 1321.0}
+{"step": 7, "acc": 33.33, "avg_think_toks": 3039.7, "end_think_rate": 33.3, "pg_loss": 0.49156, "kl_ref": 0.00299, "dcsd_kl": 0.0, "grad_norm": 0.5144, "wall_s": 1461.75}
+{"step": 8, "acc": 83.33, "avg_think_toks": 1535.7, "end_think_rate": 100.0, "pg_loss": 0.14919, "kl_ref": 0.00457, "dcsd_kl": 0.0, "grad_norm": 0.2009, "wall_s": 1201.2}
+{"step": 9, "acc": 66.67, "avg_think_toks": 2103.6, "end_think_rate": 75.0, "pg_loss": 0.03311, "kl_ref": 0.00497, "dcsd_kl": 0.0, "grad_norm": 0.2125, "wall_s": 1217.04}
+{"step": 10, "acc": 50.0, "avg_think_toks": 2056.2, "end_think_rate": 50.0, "pg_loss": 0.005, "kl_ref": 0.00679, "dcsd_kl": 0.0, "grad_norm": 0.3755, "wall_s": 1147.33}
+{"step": 11, "acc": 91.67, "avg_think_toks": 1191.1, "end_think_rate": 83.3, "pg_loss": 0.35635, "kl_ref": 0.01027, "dcsd_kl": 0.0, "grad_norm": 0.4021, "wall_s": 1341.59}
+{"step": 12, "acc": 100.0, "avg_think_toks": 2156.7, "end_think_rate": 100.0, "pg_loss": 0.15122, "kl_ref": 0.01545, "dcsd_kl": 0.0, "grad_norm": 0.1956, "wall_s": 1246.97}
