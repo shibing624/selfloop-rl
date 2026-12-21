@@ -431,11 +431,14 @@ def _train_worker(
     gen = BatchedLoopedQwen4MoeGenerator(actor, pad_token_id=pad_id, eos_token_ids=eos_ids)
 
     is_ctrl = bool(args_dict["control_t1"])
+    freeze_lora = bool(args_dict["freeze_lora"])
     if is_ctrl:
         for p in actor.workspace_entry.parameters():
             p.requires_grad_(False)
         for p in actor.cross_pass_mixers.parameters():
             p.requires_grad_(False)
+    if freeze_lora:
+        actor.set_lora_trainable(core=False, coda=False)
 
     ref_spec = str(args_dict["ref_ckpt"]).strip() or str(args_dict["init_ckpt"]).strip()
     ref_tensors = _load_canonical_ref_state(ref_spec, actor) if ref_spec else actor.loop_state_dict()
@@ -454,8 +457,11 @@ def _train_worker(
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
         n_tr = sum(p.numel() for p in all_trainable)
+        init_diag = actor.gate_diagnostics()
         print(
-            f"[SelfLoop-Qwen4] world_size={world_size}, trainable_params={n_tr:,}, control_t1={is_ctrl}, ppo_epochs={args_dict['ppo_epochs']}",
+            f"[SelfLoop-Qwen4] world_size={world_size}, trainable_params={n_tr:,}, "
+            f"control_t1={is_ctrl}, freeze_lora={freeze_lora}, ppo_epochs={args_dict['ppo_epochs']}, "
+            f"init_lora_b_rms={init_diag['mean_lora_b_rms']}, init_tanh_gs={init_diag['mean_abs_tanh_gs']}",
             flush=True,
         )
 
@@ -864,6 +870,7 @@ def _train_worker(
         tot_t = max(1.0, metrics_vec[7].item())
         rec = {
             "step": step,
+            "freeze_lora": freeze_lora,
             "acc": round(100.0 * metrics_vec[0].item() / tot_r, 2),
             "avg_think_toks": round(metrics_vec[2].item() / tot_r, 1),
             "end_think_rate": round(100.0 * metrics_vec[3].item() / tot_r, 1),
@@ -965,6 +972,12 @@ def main() -> None:
     ap.add_argument("--coda_lora_layers", type=int, default=-1)
     ap.add_argument("--gate_lora_rank", type=int, default=8)
     ap.add_argument("--control_t1", action="store_true", default=False)
+    ap.add_argument(
+        "--freeze_lora",
+        action="store_true",
+        default=False,
+        help="Pure-channel RL: freeze all Core/Coda/Router LoRAs and horizon gates (train entry+mixer+gates only)",
+    )
     ap.add_argument("--total_steps", type=int, default=40)
     ap.add_argument("--init_step", type=int, default=0)
     ap.add_argument("--prompts_per_replica", type=int, default=1)
@@ -1001,6 +1014,9 @@ def main() -> None:
     ap.add_argument("--abort_max_kl_ref", type=float, default=0.12)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+
+    if args.control_t1 and args.freeze_lora:
+        raise ValueError("Cannot combine --control_t1 with --freeze_lora (0 trainable parameters)")
 
     gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
     gpr = int(args.gpus_per_replica)
