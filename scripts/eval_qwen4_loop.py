@@ -14,6 +14,7 @@ Example (8x H20 -> 4 parallel 2-GPU pipeline workers):
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import multiprocessing as mp
@@ -23,8 +24,11 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -80,6 +84,260 @@ def _parse_arms(spec: str, *, require_explicit_mode: bool = True) -> List[Tuple[
     if not arms:
         raise ValueError(f"Empty --arms specification: {spec!r}")
     return arms
+
+
+def _validate_vllm_arms(arms: List[Tuple[str, int, float, str]]) -> Tuple[str, int, float, str]:
+    if len(arms) != 1:
+        raise ValueError(
+            f"--vllm_url serves a single fixed loop topology per server; expected exactly 1 arm, got {len(arms)}"
+        )
+    if arms[0][3] == "anchor_only":
+        raise ValueError("--vllm_url does not support anchor_only mode; use PyTorch backend for anchor_only")
+    return arms[0]
+
+
+def _build_vllm_completion_payload(
+    *,
+    model: str,
+    prompt: str,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    seed: int,
+    eos_ids: List[int],
+) -> Dict[str, Any]:
+    return {
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": int(max_new_tokens),
+        "temperature": float(temperature),
+        "top_p": float(top_p),
+        "seed": int(seed),
+        "add_special_tokens": False,
+        "skip_special_tokens": False,
+        "return_token_ids": True,
+        "stop_token_ids": list(eos_ids),
+    }
+
+
+_RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _http_json(url: str, payload: Optional[Dict[str, Any]] = None, timeout_s: float = 600.0) -> Dict[str, Any]:
+    if payload is None:
+        req = urllib.request.Request(url, method="GET")
+    else:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+    last_err: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRYABLE_HTTP_CODES:
+                raise
+            last_err = exc
+        except (
+            urllib.error.URLError,
+            http.client.IncompleteRead,
+            json.JSONDecodeError,
+            TimeoutError,
+            ConnectionError,
+        ) as exc:
+            last_err = exc
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"HTTP request failed without exception: {url}")
+
+
+def _eval_via_vllm(
+    items: List[Dict[str, Any]],
+    arm: Tuple[str, int, float, str],
+    args: argparse.Namespace,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    from transformers import AutoTokenizer
+
+    arm_name, num_passes, cd_omega, arm_mode = arm
+    is_ctrl = arm_mode == "control"
+    is_anchor_only = arm_mode == "anchor_only"
+    lora_active = is_ctrl or num_passes > 1
+
+    base_url = str(args.vllm_url).rstrip("/")
+    model_id = str(args.vllm_model).strip()
+    if not model_id:
+        models_resp = _http_json(f"{base_url}/v1/models", timeout_s=30.0)
+        data = models_resp.get("data", [])
+        if not data:
+            raise RuntimeError(f"vLLM server at {base_url} returned no models")
+        model_id = str(data[0]["id"])
+
+    tok = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
+    end_think_id = tok.convert_tokens_to_ids("</think>")
+    if not isinstance(end_think_id, int) or end_think_id < 0:
+        end_think_id = 248069
+    primary_eos = tok.eos_token_id if tok.eos_token_id is not None else 248046
+    eos_ids = [primary_eos] if primary_eos == 248044 else [primary_eos, 248044]
+
+    task = str(args.task)
+    prompts: List[str] = []
+    for it in items:
+        msg = build_prompt_for_item(it, task=task)
+        msgs = [{"role": "user", "content": msg}]
+        kw: Dict[str, Any] = {"enable_thinking": True}
+        if args.reasoning_effort:
+            kw["reasoning_effort"] = args.reasoning_effort
+        prompts.append(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **kw))
+
+    n_samples = max(1, int(args.n_samples))
+    if n_samples > 1 and float(args.temperature) <= 0.0:
+        print(
+            f"[eval:vllm:warn] n_samples={n_samples} with temperature={args.temperature} (greedy); "
+            "samples will be identical",
+            flush=True,
+        )
+    jobs: List[Tuple[int, int, int]] = []
+    for idx in range(len(items)):
+        for rep_i in range(n_samples):
+            jobs.append((idx, rep_i, int(args.seed) + idx * 1009 + rep_i * 1000003))
+
+    print(
+        f"[eval:vllm:start] url={base_url} model={model_id} arm={arm_name} T={num_passes} "
+        f"cd_omega={cd_omega} mode={arm_mode} (server topology cli_declared, unverified) "
+        f"items={len(items)} n_samples={n_samples} concurrency={args.vllm_concurrency}",
+        flush=True,
+    )
+    t0 = time.perf_counter()
+    completions_url = f"{base_url}/v1/completions"
+    raw_results: List[Optional[Tuple[str, List[int], str, bool, str]]] = [None] * len(jobs)
+
+    def _run_one(job_idx: int) -> Tuple[int, str, List[int], str, bool, str]:
+        item_idx, _, req_seed = jobs[job_idx]
+        payload = _build_vllm_completion_payload(
+            model=model_id,
+            prompt=prompts[item_idx],
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            seed=req_seed,
+            eos_ids=eos_ids,
+        )
+        resp = _http_json(completions_url, payload=payload, timeout_s=float(args.vllm_timeout))
+        choices = resp.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise RuntimeError(f"Malformed vLLM response (missing choices): {str(resp)[:200]}")
+        choice = choices[0]
+        if "text" not in choice:
+            raise RuntimeError(f"Malformed vLLM choice (missing text): {str(choice)[:200]}")
+        raw_text = str(choice["text"])
+        tids = choice.get("token_ids")
+        if isinstance(tids, list):
+            token_ids = [int(t) for t in tids]
+            exact_tids = True
+        else:
+            token_ids = tok.encode(raw_text, add_special_tokens=False)
+            exact_tids = False
+        finish_reason = str(choice.get("finish_reason") or "stop")
+        return job_idx, raw_text, token_ids, finish_reason, exact_tids, ""
+
+    done_count = 0
+    n_errors = 0
+    warned_retok = False
+    report_every = max(1, min(10, len(jobs)))
+    with ThreadPoolExecutor(max_workers=max(1, int(args.vllm_concurrency))) as pool:
+        fut_to_job = {pool.submit(_run_one, j): j for j in range(len(jobs))}
+        for fut in as_completed(fut_to_job):
+            j_idx = fut_to_job[fut]
+            try:
+                job_idx, raw_text, token_ids, finish_reason, exact_tids, err_msg = fut.result()
+            except Exception as exc:
+                n_errors += 1
+                job_idx = j_idx
+                raw_text = ""
+                token_ids = []
+                finish_reason = "error"
+                exact_tids = False
+                err_msg = f"{type(exc).__name__}: {exc}"
+                print(f"[eval:vllm:error] job={job_idx} err={err_msg}", flush=True)
+            if not exact_tids and not err_msg and not warned_retok:
+                warned_retok = True
+                print(
+                    "[eval:vllm:warn] server did not return choices[].token_ids; "
+                    "falling back to local retokenization",
+                    flush=True,
+                )
+            raw_results[job_idx] = (raw_text, token_ids, finish_reason, exact_tids, err_msg)
+            done_count += 1
+            if done_count % report_every == 0 or done_count == len(jobs):
+                print(
+                    f"[eval:vllm:{arm_name}] progress {done_count}/{len(jobs)} "
+                    f"errors={n_errors} elapsed={time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
+
+    grade_pairs: List[Tuple[Dict[str, Any], str]] = []
+    grade_indices: List[int] = []
+    cleaned_rows: List[Tuple[int, int, str, List[int], str, str]] = []
+    for (item_idx, rep_i, _), row in zip(jobs, raw_results):
+        if row is None:
+            row = ("", [], "error", False, "missing_result")
+        raw_text, token_ids, finish_reason, _, err_msg = row
+        cleaned = clean_decoded_text(raw_text)
+        row_idx = len(cleaned_rows)
+        cleaned_rows.append((item_idx, rep_i, cleaned, token_ids, finish_reason, err_msg))
+        if not err_msg:
+            grade_pairs.append((items[item_idx], cleaned))
+            grade_indices.append(row_idx)
+
+    graded_map: Dict[int, Tuple[float, str]] = {}
+    if grade_pairs:
+        graded_ok = verify_rollouts_batch(grade_pairs, max_workers=8, task=task)
+        for row_idx, res in zip(grade_indices, graded_ok):
+            graded_map[row_idx] = res
+
+    records: List[Dict[str, Any]] = []
+    for row_idx, (item_idx, rep_i, txt, token_ids, finish_reason, err_msg) in enumerate(cleaned_rows):
+        it = items[item_idx]
+        if err_msg:
+            score, reason = 0.0, f"vllm_error:{err_msg}"
+        else:
+            score, reason = graded_map[row_idx]
+        stats = compute_think_stats(token_ids, txt, end_think_id)
+        records.append(
+            {
+                "item_idx": item_idx,
+                "id": it.get("id", ""),
+                "suite": it.get("suite", "default"),
+                "difficulty": it.get("difficulty", ""),
+                "sample_idx": rep_i,
+                "correct": bool(score > 0.5),
+                "grade_status": reason,
+                "finish_reason": finish_reason,
+                **stats,
+                "text_tail": txt[-500:],
+            }
+        )
+
+    meta = {
+        "backend": "vllm",
+        "vllm_url": base_url,
+        "vllm_model": model_id,
+        "topology_source": "cli_declared",
+        "topology_verified": False,
+        "token_ids_source": "retokenized" if warned_retok else "vllm_exact",
+        "n_errors": n_errors,
+        "wall_s": round(time.perf_counter() - t0, 1),
+        "control_t1": is_ctrl,
+        "anchor_only": is_anchor_only,
+        "lora_active": lora_active,
+    }
+    return records, meta
 
 
 def _terminate_workers(procs: List[mp.Process], timeout_s: float = 5.0) -> None:
@@ -197,10 +455,14 @@ def _worker_fn(
                 )
                 decoded = [clean_decoded_text(tok.decode(smp.token_ids, skip_special_tokens=False)) for smp in samples]
                 graded = verify_rollouts_batch(list(zip(sub_items, decoded)), max_workers=8, task=task)
-                for it, smp, txt, (score, reason) in zip(sub_items, samples, decoded, graded):
+                for local_off, (it, smp, txt, (score, reason)) in enumerate(
+                    zip(sub_items, samples, decoded, graded)
+                ):
+                    global_item_idx = worker_idx + (b0 + local_off) * n_workers
                     stats = compute_think_stats(smp.token_ids, txt, end_think_id)
                     records.append(
                         {
+                            "item_idx": global_item_idx,
                             "id": it.get("id", ""),
                             "suite": it.get("suite", "default"),
                             "difficulty": it.get("difficulty", ""),
@@ -265,6 +527,25 @@ def _summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _add_pass_at_k(summary: Dict[str, Any], records: List[Dict[str, Any]], n_samples: int) -> None:
+    if n_samples <= 1 or not records:
+        return
+    grouped: Dict[Any, List[bool]] = {}
+    for idx, r in enumerate(records):
+        if "item_idx" in r and r["item_idx"] is not None:
+            key: Any = ("idx", int(r["item_idx"]))
+        elif r.get("id"):
+            key = ("id", r["id"])
+        else:
+            key = ("row", idx // n_samples)
+        grouped.setdefault(key, []).append(bool(r["correct"]))
+    if grouped:
+        pass_k = 100.0 * sum(1 for flags in grouped.values() if any(flags)) / len(grouped)
+        summary[f"pass_at_{n_samples}"] = round(pass_k, 2)
+        summary["n_unique_items"] = len(grouped)
+        summary["min_samples_per_item"] = min(len(flags) for flags in grouped.values())
+
+
 def main() -> None:
     mp.set_start_method("spawn", force=True)
     ap = argparse.ArgumentParser(description="Multi-depth evaluator for Looped Qwen4-35B-A3B")
@@ -292,13 +573,11 @@ def main() -> None:
     ap.add_argument("--item_end", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--vllm_url", default="", help="OpenAI-compatible vLLM base URL (single-arm fast eval)")
+    ap.add_argument("--vllm_model", default="", help="Model id on vLLM server (auto-detected if empty)")
+    ap.add_argument("--vllm_concurrency", type=int, default=16)
+    ap.add_argument("--vllm_timeout", type=float, default=600.0)
     args = ap.parse_args()
-
-    gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
-    gpr = int(args.gpus_per_replica)
-    if len(gpus) < gpr or len(gpus) % gpr != 0:
-        raise ValueError(f"--gpus count ({len(gpus)}) must be divisible by --gpus_per_replica ({gpr})")
-    pairs = [tuple(gpus[i : i + gpr]) for i in range(0, len(gpus), gpr)]
 
     items = [json.loads(l) for l in Path(args.eval_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
     if args.suite:
@@ -313,6 +592,50 @@ def main() -> None:
 
     out_path = Path(args.out_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if str(args.vllm_url).strip():
+        arm = _validate_vllm_arms(arms)
+        arm_name, num_passes, cd_omega, arm_mode = arm
+        records, vmeta = _eval_via_vllm(items, arm, args)
+        summary = _summarize(records)
+        _add_pass_at_k(summary, records, max(1, int(args.n_samples)))
+        summary["num_passes"] = num_passes
+        summary["cd_omega"] = cd_omega
+        summary["mode"] = arm_mode
+        summary["control_t1"] = bool(vmeta["control_t1"])
+        summary["anchor_only"] = bool(vmeta["anchor_only"])
+        summary["lora_active"] = bool(vmeta["lora_active"])
+        summary["wall_s"] = vmeta["wall_s"]
+        report = {
+            "model_path": args.model_path,
+            "ckpt": args.ckpt,
+            "eval_jsonl": args.eval_jsonl,
+            "backend": "vllm",
+            "vllm_url": vmeta["vllm_url"],
+            "vllm_model": vmeta["vllm_model"],
+            "topology_source": vmeta["topology_source"],
+            "topology_verified": vmeta["topology_verified"],
+            "token_ids_source": vmeta["token_ids_source"],
+            "n_errors": vmeta["n_errors"],
+            "n_items": len(items),
+            "n_samples": max(1, int(args.n_samples)),
+            "arms": {arm_name: summary},
+            "records_by_arm": {arm_name: records},
+        }
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        compact = {k: v for k, v in report.items() if k != "records_by_arm"}
+        print(json.dumps(compact, ensure_ascii=False, indent=2), flush=True)
+        if int(vmeta["n_errors"]) > 0:
+            raise RuntimeError(
+                f"vLLM eval completed with {vmeta['n_errors']} request error(s); partial results saved to {out_path}"
+            )
+        return
+
+    gpus = [int(x) for x in args.gpus.split(",") if x.strip()]
+    gpr = int(args.gpus_per_replica)
+    if len(gpus) < gpr or len(gpus) % gpr != 0:
+        raise ValueError(f"--gpus count ({len(gpus)}) must be divisible by --gpus_per_replica ({gpr})")
+    pairs = [tuple(gpus[i : i + gpr]) for i in range(0, len(gpus), gpr)]
     shard_dir = Path(tempfile.mkdtemp(prefix=f".{out_path.stem}_shards_", dir=str(out_path.parent)))
 
     args_dict = vars(args)
@@ -359,6 +682,7 @@ def main() -> None:
                         merged.append(by_rank[r]["records"][j])
             arm_records[arm_name] = merged
             summary = _summarize(merged)
+            _add_pass_at_k(summary, merged, max(1, int(args.n_samples)))
             summary["num_passes"] = num_passes
             summary["cd_omega"] = cd_omega
             summary["mode"] = arm_mode
