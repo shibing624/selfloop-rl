@@ -242,6 +242,56 @@ def _compute_rollout_loss_scale(
     raise ValueError(f"Unsupported loss_agg: {loss_agg!r}")
 
 
+def _resolve_dist_topology(
+    *,
+    local_world_size: int,
+    master_addr: str,
+    master_port: int,
+    rank_offset: int,
+    global_world_size: int,
+) -> Tuple[str, int, int, int]:
+    """Validate and resolve single-node or multi-node Gloo rendezvous parameters."""
+    if local_world_size <= 0:
+        raise ValueError(f"local_world_size must be positive, got {local_world_size}")
+    if rank_offset < 0:
+        raise ValueError(f"rank_offset must be >= 0, got {rank_offset}")
+    if global_world_size < 0:
+        raise ValueError(f"global_world_size must be >= 0 (0=auto), got {global_world_size}")
+    world_size = local_world_size if global_world_size == 0 else int(global_world_size)
+    if world_size < rank_offset + local_world_size:
+        raise ValueError(
+            f"global_world_size ({world_size}) < rank_offset ({rank_offset}) + local_world_size ({local_world_size})"
+        )
+    addr = str(master_addr).strip()
+    if not addr:
+        raise ValueError("master_addr must be non-empty")
+    port = int(master_port)
+    if port < 0 or port > 65535:
+        raise ValueError(f"master_port must be in [0, 65535], got {port}")
+    if world_size > local_world_size:
+        if port <= 0:
+            raise ValueError("--master_port (1..65535) is required for multi-node training")
+    elif port == 0:
+        port = _find_free_port()
+    return addr, port, int(rank_offset), world_size
+
+
+def _move_to_device(obj: Any, device: Any) -> Any:
+    """Recursively move nested tensors (dict/list/tuple) to target device."""
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device=device)
+    if isinstance(obj, tuple):
+        moved = tuple(_move_to_device(x, device) for x in obj)
+        if type(obj) is not tuple and hasattr(obj, "_fields"):
+            return type(obj)(*moved)
+        return moved
+    if isinstance(obj, list):
+        return [_move_to_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_to_device(v, device) for k, v in obj.items()}
+    return obj
+
+
 class OnlineFDRSampler:
     """Online frontier-difficulty resampler weighting prompts near ``p ~= 0.50``."""
 
@@ -353,6 +403,7 @@ def _train_worker(
     rank: int,
     world_size: int,
     gpu_group: Tuple[int, ...],
+    master_addr: str,
     master_port: int,
     prompts: List[Dict[str, Any]],
     args_dict: Dict[str, Any],
@@ -363,7 +414,7 @@ def _train_worker(
     if world_size > 1:
         dist.init_process_group(
             backend="gloo",
-            init_method=f"tcp://127.0.0.1:{master_port}",
+            init_method=f"tcp://{master_addr}:{master_port}",
             rank=rank,
             world_size=world_size,
             timeout=datetime.timedelta(hours=2),
@@ -514,6 +565,7 @@ def _train_worker(
     p_per_rep = int(args_dict["prompts_per_replica"])
     max_seq_len = int(args_dict["max_seq_len"])
     head_dev = actor.lm_head.weight.device
+    offload_prepared = len(gpu_group) == 1
     aes_beta = float(args_dict["aes_beta"])
     aes_q = float(args_dict["aes_quantile"])
     loss_per_depth = bool(args_dict["loss_per_depth"])
@@ -772,6 +824,7 @@ def _train_worker(
                             h_teacher = out_t.last_hidden_state.detach()
                     else:
                         h_teacher = out_t.last_hidden_state.detach()
+                    del out_t
                 prepared.append(
                     {
                         "ids_head": ids_t.to(head_dev),
@@ -779,27 +832,35 @@ def _train_worker(
                         "adv": row["adv"],
                         "adv_tok": adv_tok,
                         "num_passes": row_t,
-                        "anchor_h": anchor_h,
-                        "cmm": cmm,
-                        "cm": cm,
-                        "pe0": pe0,
-                        "pe1": pe1,
+                        "anchor_h": _move_to_device(anchor_h, "cpu") if offload_prepared else anchor_h,
+                        "cmm": _move_to_device(cmm, "cpu") if offload_prepared else cmm,
+                        "cm": _move_to_device(cm, "cpu") if offload_prepared else cm,
+                        "pe0": _move_to_device(pe0, "cpu") if offload_prepared else pe0,
+                        "pe1": _move_to_device(pe1, "cpu") if offload_prepared else pe1,
                         "old_logp": old_logp.detach(),
                         "ref_logp": old_logp.detach(),
-                        "h_teacher": h_teacher,
+                        "h_teacher": _move_to_device(h_teacher, "cpu") if offload_prepared else h_teacher,
                     }
                 )
+                del anchor_h, cmm, cm, pe0, pe1, out_old, h_teacher
+            if offload_prepared:
+                torch.cuda.empty_cache()
 
             if beta_kl > 0.0 and prepared:
                 cur_sd_backup = _swap_actor_state(actor, ref_tensors, zero_missing_lora_b=True)
                 try:
                     for item in prepared:
+                        a_h = _move_to_device(item["anchor_h"], actor.dev0) if offload_prepared else item["anchor_h"]
+                        a_cmm = _move_to_device(item["cmm"], actor.dev0) if offload_prepared else item["cmm"]
+                        a_cm = _move_to_device(item["cm"], actor.dev0) if offload_prepared else item["cm"]
+                        a_pe0 = _move_to_device(item["pe0"], actor.dev0) if offload_prepared else item["pe0"]
+                        a_pe1 = _move_to_device(item["pe1"], actor.dev0) if offload_prepared else item["pe1"]
                         out_ref = actor.forward_from_anchor(
-                            item["anchor_h"],
-                            item["cmm"],
-                            item["cm"],
-                            item["pe0"],
-                            item["pe1"],
+                            a_h,
+                            a_cmm,
+                            a_cm,
+                            a_pe0,
+                            a_pe1,
                             num_passes=item["num_passes"],
                             control_t1=is_ctrl,
                         )
@@ -807,8 +868,11 @@ def _train_worker(
                             actor.lm_head, out_ref.last_hidden_state, item["ids_head"], item["resp_start"]
                         )
                         item["ref_logp"] = r_logp.detach()
+                        del a_h, a_cmm, a_cm, a_pe0, a_pe1, out_ref, r_logp
                 finally:
                     _swap_actor_state(actor, cur_sd_backup, zero_missing_lora_b=False)
+                if offload_prepared:
+                    torch.cuda.empty_cache()
 
         # 4. Backward pass over trainable loop/LoRA parameters (`ppo_epochs` updates)
         actor.train()
@@ -852,12 +916,18 @@ def _train_worker(
             ep_kl = 0.0
             ep_dist = 0.0
             for item, d_weight in zip(prepared, depth_weights):
+                a_h = _move_to_device(item["anchor_h"], actor.dev0) if offload_prepared else item["anchor_h"]
+                a_cmm = _move_to_device(item["cmm"], actor.dev0) if offload_prepared else item["cmm"]
+                a_cm = _move_to_device(item["cm"], actor.dev0) if offload_prepared else item["cm"]
+                a_pe0 = _move_to_device(item["pe0"], actor.dev0) if offload_prepared else item["pe0"]
+                a_pe1 = _move_to_device(item["pe1"], actor.dev0) if offload_prepared else item["pe1"]
+                a_ht = _move_to_device(item["h_teacher"], head_dev) if offload_prepared else item["h_teacher"]
                 out_new = actor.forward_from_anchor(
-                    item["anchor_h"],
-                    item["cmm"],
-                    item["cm"],
-                    item["pe0"],
-                    item["pe1"],
+                    a_h,
+                    a_cmm,
+                    a_cm,
+                    a_pe0,
+                    a_pe1,
                     num_passes=item["num_passes"],
                     control_t1=is_ctrl,
                 )
@@ -866,7 +936,7 @@ def _train_worker(
                     out_new.last_hidden_state,
                     item["ids_head"],
                     item["resp_start"],
-                    h_teacher=item["h_teacher"],
+                    h_teacher=a_ht,
                 )
                 ratio = torch.exp((new_logp - item["old_logp"]).clamp(-5.0, 5.0))
                 adv = item["adv_tok"].to(new_logp.device) if item["adv_tok"] is not None else item["adv"]
@@ -895,6 +965,7 @@ def _train_worker(
                 loss = loss_tok.sum() * scale
                 loss.backward()
                 ep_pg += float(pg_tok.mean().item() if loss_agg == "seq_mean" else pg_tok.sum().item())
+                del a_h, a_cmm, a_cm, a_pe0, a_pe1, a_ht, out_new, new_logp, dcsd_kl, loss_tok, loss
 
             if world_size > 1 and global_has_any:
                 for p in all_trainable:
@@ -1011,6 +1082,10 @@ def main() -> None:
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     ap.add_argument("--gpus_per_replica", type=int, default=2, choices=[1, 2])
+    ap.add_argument("--master_addr", default="127.0.0.1")
+    ap.add_argument("--master_port", type=int, default=0)
+    ap.add_argument("--rank_offset", type=int, default=0)
+    ap.add_argument("--global_world_size", type=int, default=0)
     ap.add_argument("--split_layer", type=int, default=20)
     ap.add_argument("--ple_device", default="cpu")
     ap.add_argument("--experts_impl", default="grouped_mm", choices=["eager", "grouped_mm", "batched_mm"])
@@ -1103,27 +1178,60 @@ def main() -> None:
     pairs = [tuple(gpus[i : i + gpr]) for i in range(0, len(gpus), gpr)]
 
     prompts = [json.loads(l) for l in Path(args.train_jsonl).read_text(encoding="utf-8").splitlines() if l.strip()]
-    port = _find_free_port()
+    master_addr, port, rank_offset, global_world_size = _resolve_dist_topology(
+        local_world_size=len(pairs),
+        master_addr=args.master_addr,
+        master_port=args.master_port,
+        rank_offset=args.rank_offset,
+        global_world_size=args.global_world_size,
+    )
     args_dict = vars(args)
+    is_multinode = global_world_size > len(pairs)
+    out_dir_p = Path(args.output_dir)
+    abort_sentinel = out_dir_p / ".abort_multinode"
+    abort_token = f"{master_addr}:{port}"
+    if is_multinode:
+        out_dir_p.mkdir(parents=True, exist_ok=True)
+        if rank_offset == 0 and abort_sentinel.exists() and abort_sentinel.read_text(encoding="utf-8").strip() == abort_token:
+            abort_sentinel.unlink(missing_ok=True)
 
     procs: List[mp.Process] = []
     try:
         for r, pair in enumerate(pairs):
-            p = mp.Process(target=_train_worker, args=(r, len(pairs), pair, port, prompts, args_dict))
+            p = mp.Process(
+                target=_train_worker,
+                args=(rank_offset + r, global_world_size, pair, master_addr, port, prompts, args_dict),
+            )
             p.start()
             procs.append(p)
         while any(p.is_alive() for p in procs):
+            if is_multinode and abort_sentinel.exists():
+                try:
+                    if abort_sentinel.read_text(encoding="utf-8").strip() == abort_token:
+                        _terminate_workers(procs)
+                        raise RuntimeError(f"Peer node signaled multi-node abort for {abort_token}")
+                except OSError:
+                    pass
             for p in procs:
                 if not p.is_alive() and p.exitcode not in (None, 0):
+                    if is_multinode:
+                        abort_sentinel.write_text(abort_token + "\n", encoding="utf-8")
                     _terminate_workers(procs)
                     raise RuntimeError(f"Training worker exited with code {p.exitcode}")
             time.sleep(0.5)
         for p in procs:
             p.join()
             if p.exitcode != 0:
+                if is_multinode:
+                    abort_sentinel.write_text(abort_token + "\n", encoding="utf-8")
                 _terminate_workers(procs)
                 raise RuntimeError(f"Training worker exited with code {p.exitcode}")
     except BaseException:
+        if is_multinode and not abort_sentinel.exists():
+            try:
+                abort_sentinel.write_text(abort_token + "\n", encoding="utf-8")
+            except OSError:
+                pass
         _terminate_workers(procs)
         raise
 

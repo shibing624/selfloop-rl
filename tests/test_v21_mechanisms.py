@@ -232,3 +232,46 @@ def test_drgrpo_seq_mean_eliminates_length_bias_and_masks_truncated_neg():
     assert ws_ddp[0] == pytest.approx(2.0 / 3.0)
     with pytest.raises(ValueError, match="Unsupported loss_agg"):
         _rl._compute_depth_loss_weights([], loss_agg="invalid")
+
+
+def test_multinode_topology_and_cpu_offload_helpers():
+    from collections import namedtuple
+
+    addr, port, off, ws = _rl._resolve_dist_topology(
+        local_world_size=8, master_addr="127.0.0.1", master_port=0, rank_offset=0, global_world_size=0
+    )
+    assert addr == "127.0.0.1" and port > 0 and off == 0 and ws == 8
+
+    addr2, port2, off2, ws2 = _rl._resolve_dist_topology(
+        local_world_size=4, master_addr="29.226.50.71", master_port=29515, rank_offset=8, global_world_size=12
+    )
+    assert (addr2, port2, off2, ws2) == ("29.226.50.71", 29515, 8, 12)
+
+    with pytest.raises(ValueError, match="--master_port"):
+        _rl._resolve_dist_topology(
+            local_world_size=4, master_addr="29.226.50.71", master_port=0, rank_offset=8, global_world_size=12
+        )
+    with pytest.raises(ValueError, match="master_port must be in"):
+        _rl._resolve_dist_topology(
+            local_world_size=4, master_addr="29.226.50.71", master_port=70000, rank_offset=0, global_world_size=4
+        )
+    with pytest.raises(ValueError, match="global_world_size must be >= 0"):
+        _rl._resolve_dist_topology(
+            local_world_size=4, master_addr="127.0.0.1", master_port=0, rank_offset=0, global_world_size=-8
+        )
+    with pytest.raises(ValueError, match="global_world_size"):
+        _rl._resolve_dist_topology(
+            local_world_size=4, master_addr="29.226.50.71", master_port=29515, rank_offset=8, global_world_size=10
+        )
+
+    Pair = namedtuple("Pair", ["cos", "sin"])
+    nested = {
+        "a": torch.ones(2),
+        "b": Pair(torch.zeros(1), torch.ones(1)),
+        "c": [torch.ones(1), "keep", None],
+    }
+    moved = _rl._move_to_device(nested, "meta")
+    assert moved["a"].device.type == "meta"
+    assert isinstance(moved["b"], Pair)
+    assert moved["b"].cos.device.type == "meta" and moved["b"].sin.device.type == "meta"
+    assert moved["c"][0].device.type == "meta" and moved["c"][1] == "keep" and moved["c"][2] is None
