@@ -171,13 +171,16 @@ def _compute_depth_loss_weights(
     *,
     max_weight: float = 3.0,
     global_tok_by_depth: Optional[Dict[int, float]] = None,
+    loss_agg: str = "token_mean",
 ) -> List[float]:
     """Balance policy-gradient loss equally across unique rollout depths ``num_passes``.
 
     When ``global_tok_by_depth`` is provided (all-reduced across replicas), weighting is
-    consistent across ranks. Clamped weights are renormalized so the weighted token mass
-    equals the unweighted token mass (preserving overall loss scale).
+    consistent across ranks. Clamped weights are renormalized so the weighted mass
+    equals the unweighted mass (tokens for ``token_mean``, sequences for ``seq_mean``).
     """
+    if loss_agg not in ("token_mean", "seq_mean"):
+        raise ValueError(f"Unsupported loss_agg: {loss_agg!r}")
     if not items:
         return []
     if global_tok_by_depth is not None:
@@ -188,7 +191,7 @@ def _compute_depth_loss_weights(
         total_toks = 0.0
         for it in items:
             d = int(it["num_passes"])
-            n_tok = float(it["old_logp"].shape[1])
+            n_tok = 1.0 if loss_agg == "seq_mean" else float(it["old_logp"].shape[1])
             tok_by_depth[d] = tok_by_depth.get(d, 0.0) + n_tok
             total_toks += n_tok
     n_depths = len(tok_by_depth)
@@ -207,6 +210,36 @@ def _compute_depth_loss_weights(
         d = int(it["num_passes"])
         weights.append(clamped_by_d.get(d, 1.0) * renorm)
     return weights
+
+
+def _should_mask_truncated_neg(
+    *,
+    resp_tokens: int,
+    max_new_tokens: int,
+    seq_truncated: bool,
+    advantage: float,
+    correct: float = 0.0,
+    enabled: bool,
+) -> bool:
+    """DAPO overlong filtering: drop failed budget-truncated rollouts from policy updates."""
+    if not enabled or float(advantage) >= 0.0 or float(correct) > 0.5:
+        return False
+    return bool(int(resp_tokens) >= int(max_new_tokens) or bool(seq_truncated))
+
+
+def _compute_rollout_loss_scale(
+    *,
+    seq_len: int,
+    loss_agg: str,
+    global_tok_mean: float,
+    global_seq_mean: float,
+) -> float:
+    """Return multiplicative loss scale for token-mean vs Dr.GRPO seq-mean aggregation."""
+    if loss_agg == "token_mean":
+        return 1.0 / max(1.0, float(global_tok_mean))
+    if loss_agg == "seq_mean":
+        return 1.0 / (max(1.0, float(seq_len)) * max(1.0, float(global_seq_mean)))
+    raise ValueError(f"Unsupported loss_agg: {loss_agg!r}")
 
 
 class OnlineFDRSampler:
@@ -484,6 +517,9 @@ def _train_worker(
     aes_beta = float(args_dict["aes_beta"])
     aes_q = float(args_dict["aes_quantile"])
     loss_per_depth = bool(args_dict["loss_per_depth"])
+    loss_agg = str(args_dict["loss_agg"])
+    mask_trunc_neg = bool(args_dict["mask_truncated_neg"])
+    max_new_toks = int(args_dict["max_new_tokens"])
     use_fdr = bool(args_dict["use_fdr"])
     fdr_sampler = (
         OnlineFDRSampler(len(prompts), anchor_easy_weight=float(args_dict["fdr_easy_weight"]))
@@ -581,6 +617,7 @@ def _train_worker(
         local_total = 0
         local_think = 0
         local_end = 0
+        local_masked_trunc = 0
         all_pairs: List[Tuple[Dict[str, Any], str]] = []
         all_decoded: List[List[Tuple[Any, str]]] = []
         for it, sub in zip(batch_items, samples_by_prompt):
@@ -655,8 +692,20 @@ def _train_worker(
             for r in scored:
                 if len(r["prompt_ids"]) >= max_seq_len - 1:
                     continue
+                raw_resp_len = len(r["token_ids"])
+                seq_truncated = (len(r["prompt_ids"]) + raw_resp_len) > max_seq_len
                 full = (r["prompt_ids"] + list(r["token_ids"]))[:max_seq_len]
                 if len(full) <= len(r["prompt_ids"]) + 1:
+                    continue
+                if _should_mask_truncated_neg(
+                    resp_tokens=raw_resp_len,
+                    max_new_tokens=max_new_toks,
+                    seq_truncated=seq_truncated,
+                    advantage=float(r["advantage"]),
+                    correct=float(r["correct"]),
+                    enabled=mask_trunc_neg,
+                ):
+                    local_masked_trunc += 1
                     continue
                 keep_for_aes = bool(
                     aes_beta > 0.0
@@ -764,14 +813,17 @@ def _train_worker(
         # 4. Backward pass over trainable loop/LoRA parameters (`ppo_epochs` updates)
         actor.train()
         local_toks = sum(x["old_logp"].shape[1] for x in prepared)
+        local_seqs = len(prepared)
         has_any_t = torch.tensor([1 if prepared else 0], dtype=torch.int64)
         if world_size > 1:
             dist.all_reduce(has_any_t, op=dist.ReduceOp.MAX)
-            t_tok = torch.tensor([float(local_toks)], dtype=torch.float64)
-            dist.all_reduce(t_tok, op=dist.ReduceOp.SUM)
-            global_tok_mean = max(1.0, t_tok.item() / world_size)
+            t_cnt = torch.tensor([float(local_toks), float(local_seqs)], dtype=torch.float64)
+            dist.all_reduce(t_cnt, op=dist.ReduceOp.SUM)
+            global_tok_mean = max(1.0, t_cnt[0].item() / world_size)
+            global_seq_mean = max(1.0, t_cnt[1].item() / world_size)
         else:
             global_tok_mean = max(1.0, float(local_toks))
+            global_seq_mean = max(1.0, float(local_seqs))
         global_has_any = int(has_any_t.item()) > 0
 
         pg_sum = 0.0
@@ -785,11 +837,13 @@ def _train_worker(
             for item in prepared:
                 d_key = int(item["num_passes"])
                 if d_key in d_to_i:
-                    tok_vec[d_to_i[d_key]] += float(item["old_logp"].shape[1])
+                    tok_vec[d_to_i[d_key]] += 1.0 if loss_agg == "seq_mean" else float(item["old_logp"].shape[1])
             if world_size > 1:
                 dist.all_reduce(tok_vec, op=dist.ReduceOp.SUM)
             g_tok_by_d = {d: float(tok_vec[i].item()) for i, d in enumerate(known_depths)}
-            depth_weights = _compute_depth_loss_weights(prepared, global_tok_by_depth=g_tok_by_d)
+            depth_weights = _compute_depth_loss_weights(
+                prepared, global_tok_by_depth=g_tok_by_d, loss_agg=loss_agg
+            )
         else:
             depth_weights = [1.0] * len(prepared)
         for _ppo_ep in range(ppo_epochs):
@@ -825,15 +879,22 @@ def _train_worker(
                     log_r = torch.clamp(item["ref_logp"] - new_logp, -10.0, 10.0)
                     kl_ref = torch.clamp(torch.exp(log_r) - log_r - 1.0, 0.0, 10.0)
                     loss_tok = loss_tok + beta_kl * kl_ref
-                    ep_kl += float(kl_ref.sum().item())
+                    ep_kl += float(kl_ref.mean().item() if loss_agg == "seq_mean" else kl_ref.sum().item())
 
                 if dcsd_kl is not None and distill_w > 0.0:
                     loss_tok = loss_tok + distill_w * dcsd_kl
-                    ep_dist += float(dcsd_kl.sum().item())
+                    ep_dist += float(dcsd_kl.mean().item() if loss_agg == "seq_mean" else dcsd_kl.sum().item())
 
-                loss = loss_tok.sum() / global_tok_mean
+                seq_len = int(new_logp.shape[1])
+                scale = _compute_rollout_loss_scale(
+                    seq_len=seq_len,
+                    loss_agg=loss_agg,
+                    global_tok_mean=global_tok_mean,
+                    global_seq_mean=global_seq_mean,
+                )
+                loss = loss_tok.sum() * scale
                 loss.backward()
-                ep_pg += float(pg_tok.sum().item())
+                ep_pg += float(pg_tok.mean().item() if loss_agg == "seq_mean" else pg_tok.sum().item())
 
             if world_size > 1 and global_has_any:
                 for p in all_trainable:
@@ -860,6 +921,8 @@ def _train_worker(
                 float(kl_sum),
                 float(dist_sum),
                 float(local_toks),
+                float(local_seqs),
+                float(local_masked_trunc),
             ],
             dtype=torch.float64,
         )
@@ -867,27 +930,30 @@ def _train_worker(
             dist.all_reduce(metrics_vec, op=dist.ReduceOp.SUM)
 
         tot_r = max(1.0, metrics_vec[1].item())
-        tot_t = max(1.0, metrics_vec[7].item())
+        tot_denom = max(1.0, metrics_vec[8].item() if loss_agg == "seq_mean" else metrics_vec[7].item())
         rec = {
             "step": step,
             "freeze_lora": freeze_lora,
+            "loss_agg": loss_agg,
+            "masked_trunc": int(metrics_vec[9].item()),
             "acc": round(100.0 * metrics_vec[0].item() / tot_r, 2),
             "avg_think_toks": round(metrics_vec[2].item() / tot_r, 1),
             "end_think_rate": round(100.0 * metrics_vec[3].item() / tot_r, 1),
-            "pg_loss": round(metrics_vec[4].item() / tot_t, 5),
-            "kl_ref": round(metrics_vec[5].item() / tot_t, 5),
-            "dcsd_kl": round(metrics_vec[6].item() / tot_t, 5),
+            "pg_loss": round(metrics_vec[4].item() / tot_denom, 5),
+            "kl_ref": round(metrics_vec[5].item() / tot_denom, 5),
+            "dcsd_kl": round(metrics_vec[6].item() / tot_denom, 5),
             "grad_norm": round(gnorm, 4),
             "zero_grad_step": not global_has_any,
             "wall_s": round(time.perf_counter() - t0, 2),
         }
-        cb_history.append(
-            {
-                "acc": float(rec["acc"]),
-                "end_think_rate": float(rec["end_think_rate"]),
-                "kl_ref": float(rec["kl_ref"]),
-            }
-        )
+        if global_has_any:
+            cb_history.append(
+                {
+                    "acc": float(rec["acc"]),
+                    "end_think_rate": float(rec["end_think_rate"]),
+                    "kl_ref": float(rec["kl_ref"]),
+                }
+            )
         trip_reason = _check_rl_circuit_breaker(
             cb_history,
             window=int(args_dict["abort_rolling_window"]),
@@ -1007,6 +1073,18 @@ def main() -> None:
     ap.add_argument("--max_correct_reward", type=float, default=1.35)
     ap.add_argument("--unclosed_correct_reward", type=float, default=0.25)
     ap.add_argument("--adv_norm", default="std", choices=["none", "std"])
+    ap.add_argument(
+        "--loss_agg",
+        default="token_mean",
+        choices=["token_mean", "seq_mean"],
+        help="Policy loss aggregation: token_mean (default) or seq_mean (Dr.GRPO length-unbiased)",
+    )
+    ap.add_argument(
+        "--mask_truncated_neg",
+        action="store_true",
+        default=False,
+        help="DAPO overlong filtering: drop failed budget-truncated rollouts from policy updates",
+    )
     ap.add_argument("--save_every", type=int, default=10)
     ap.add_argument("--abort_rolling_window", type=int, default=10)
     ap.add_argument("--abort_min_rolling_acc", type=float, default=35.0)

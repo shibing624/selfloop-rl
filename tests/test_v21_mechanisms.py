@@ -152,3 +152,83 @@ def test_exact_f64_qr_svd_lora_soup():
     assert stats["lerp_gated_pairs"] == 1
     assert torch.allclose(merged["layer.0.gated.lora_a"], a1)
     assert torch.allclose(merged["layer.0.gated.lora_b"], b1)
+
+
+def test_drgrpo_seq_mean_eliminates_length_bias_and_masks_truncated_neg():
+    # Sequence-mean scale gives identical total weight to short (1500) and long (8192) rollouts
+    s_short = _rl._compute_rollout_loss_scale(
+        seq_len=1500, loss_agg="seq_mean", global_tok_mean=15000.0, global_seq_mean=6.0
+    )
+    s_long = _rl._compute_rollout_loss_scale(
+        seq_len=8192, loss_agg="seq_mean", global_tok_mean=15000.0, global_seq_mean=6.0
+    )
+    # 5 correct short (+1/6) + 1 wrong long (-5/6) must sum to EXACTLY 0.0 under seq_mean
+    total_pg = 5 * (-(1.0 / 6.0) * 1500 * s_short) + 1 * (-(-5.0 / 6.0) * 8192 * s_long)
+    assert total_pg == pytest.approx(0.0, abs=1e-12)
+
+    # Under token_mean, the same group is heavily positive (negative-gradient dominated)
+    t_scale = _rl._compute_rollout_loss_scale(
+        seq_len=1500, loss_agg="token_mean", global_tok_mean=15692.0, global_seq_mean=6.0
+    )
+    tok_pg = 5 * (-(1.0 / 6.0) * 1500 * t_scale) + 1 * (-(-5.0 / 6.0) * 8192 * t_scale)
+    assert tok_pg > 0.30
+
+    # Depth weighting under seq_mean balances by sequence count, not token length
+    items = [
+        {"num_passes": 3, "old_logp": torch.zeros(1, 100)},
+        {"num_passes": 3, "old_logp": torch.zeros(1, 100)},
+        {"num_passes": 3, "old_logp": torch.zeros(1, 100)},
+        {"num_passes": 4, "old_logp": torch.zeros(1, 8000)},
+    ]
+    ws = _rl._compute_depth_loss_weights(items, loss_agg="seq_mean")
+    assert sum(ws[:3]) == pytest.approx(ws[3])
+    assert sum(ws) == pytest.approx(4.0)
+
+    # Overlong filtering only masks negative-advantage budget-truncated rollouts
+    assert _rl._should_mask_truncated_neg(
+        resp_tokens=8192, max_new_tokens=8192, seq_truncated=False, advantage=-0.5, correct=0.0, enabled=True
+    )
+    assert _rl._should_mask_truncated_neg(
+        resp_tokens=4000, max_new_tokens=8192, seq_truncated=True, advantage=-0.5, correct=0.0, enabled=True
+    )
+    # Correct rollouts (e.g. unclosed-correct with negative adv) are never masked
+    assert not _rl._should_mask_truncated_neg(
+        resp_tokens=8192, max_new_tokens=8192, seq_truncated=False, advantage=-0.5, correct=1.0, enabled=True
+    )
+    assert not _rl._should_mask_truncated_neg(
+        resp_tokens=8192, max_new_tokens=8192, seq_truncated=False, advantage=0.5, correct=0.0, enabled=True
+    )
+    assert not _rl._should_mask_truncated_neg(
+        resp_tokens=1200, max_new_tokens=8192, seq_truncated=False, advantage=-0.5, correct=0.0, enabled=True
+    )
+    assert not _rl._should_mask_truncated_neg(
+        resp_tokens=8192, max_new_tokens=8192, seq_truncated=False, advantage=-0.5, correct=0.0, enabled=False
+    )
+
+    # Multi-rank DDP seq_mean gradient check (unequal rollout counts & lengths across 2 ranks)
+    rank_rollouts = [[(100, 2.0), (8000, -1.0)], [(500, 3.0)]]
+    world_size = len(rank_rollouts)
+    n_total = sum(len(r) for r in rank_rollouts)
+    global_seq_mean = n_total / world_size
+    rank_grads = []
+    for rollouts in rank_rollouts:
+        g = 0.0
+        for seq_len, per_tok_grad in rollouts:
+            scale = _rl._compute_rollout_loss_scale(
+                seq_len=seq_len, loss_agg="seq_mean", global_tok_mean=1.0, global_seq_mean=global_seq_mean
+            )
+            g += (seq_len * per_tok_grad) * scale
+        rank_grads.append(g)
+    ddp_grad = sum(rank_grads) / world_size
+    expected_grad = (2.0 - 1.0 + 3.0) / n_total
+    assert ddp_grad == pytest.approx(expected_grad, abs=1e-12)
+
+    # Cross-rank global_tok_by_depth under seq_mean & invalid loss_agg guard on empty items
+    ws_ddp = _rl._compute_depth_loss_weights(
+        [{"num_passes": 3, "old_logp": torch.zeros(1, 500)}],
+        global_tok_by_depth={3: 3.0, 4: 1.0},
+        loss_agg="seq_mean",
+    )
+    assert ws_ddp[0] == pytest.approx(2.0 / 3.0)
+    with pytest.raises(ValueError, match="Unsupported loss_agg"):
+        _rl._compute_depth_loss_weights([], loss_agg="invalid")
