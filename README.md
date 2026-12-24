@@ -1,6 +1,6 @@
 <h1 align="center">SelfLoop-RL</h1>
 
-<p align="center"><b>Higher Accuracy with Shorter Reasoning in Looped Language Models</b><br />Open-source post-training framework and released checkpoints for <code>Ouro-1.4B</code>, <code>Ouro-2.6B</code>, and <code>Qwen4-35B-A3B</code>.</p>
+<p align="center"><b>Higher Accuracy with Shorter Reasoning in Looped Language Models</b><br />Up to <b>+4.4 pp</b> higher accuracy with <b>24%–40% fewer tokens</b> on <code>Ouro-1.4B / 2.6B</code>, and up to <b>+5.83 pp</b> on AIME 24/25, <b>+4.55 pp</b> on GPQA Diamond, and <b>+1.45 pp</b> across 7 benchmarks on a <b>100% frozen</b> <code>Qwen4-35B-A3B</code> backbone using only a <b>12.87M</b> plug-in recurrence adapter.</p>
 
 <h3 align="center">
   <a href="https://arxiv.org/abs/2612.28220">📄 Paper (arXiv)</a>
@@ -25,13 +25,12 @@
 
 ---
 
-## What is SelfLoop-RL?
+## How It Works
 
-Reasoning models often spend large portions of their output budget on redundant checking. **SelfLoop-RL** post-trains looped language models so they produce **shorter, more accurate reasoning**:
+Reasoning models often keep overchecking long after finding the right answer. **SelfLoop-RL** trains looped language models to use internal recurrent passes so they **think deeper in latent space and write shorter, more accurate chains of thought**:
 
-- **Higher accuracy, fewer tokens**: On `Ouro-1.4B` and `Ouro-2.6B`, SelfLoop-RL raises MATH-500 accuracy by **+4.0 to +4.4 pp** while cutting output tokens by **24% to 40%**, and improves zero-shot Python coding (`HumanEval + MBPP+`).
-- **Lightweight `12.87M` frozen-backbone adapter for 35B MoE**: On `Qwen4-35B-A3B`, freezing **100%** of the 35B backbone and training only a `12.87M` pure-channel recurrence adapter (zero external teacher distillation, frozen zero LoRA) boosts **8K AIME 24/25 by up to +5.83 pp (74.17% → 80.00%)**, **GPQA Diamond by +4.55 pp**, and **7-benchmark average by +1.45 pp**, while shortening long reasoning traces.
-- **Ready to run**: All models are live on Hugging Face for `transformers`, `vLLM`, and single-GPU 96GB inference.
+- **Compact looped models (`Ouro-1.4B / 2.6B`)**: Non-saturated length shaping and depth-cross self-distillation cut output tokens by **24%–40%** while lifting math and zero-shot code accuracy.
+- **Frozen-backbone 35B MoE plug-in (`Qwen4-35B-A3B`)**: We freeze **100%** of the 35B backbone and lock all LoRA weights identically to zero, training only **`12.87M` recurrent-channel parameters** (a `164 MB` plug-in, zero external teacher distillation). At inference, you can dial recurrent depth `T=1..4`; disabling the recurrent channel (`T=1` or zero-state) reproduces the stock base model identically.
 
 ---
 
@@ -41,26 +40,39 @@ Reasoning models often spend large portions of their output budget on redundant 
   <img src="https://raw.githubusercontent.com/shibing624/selfloop-rl/main/docs/assets/benchmark_selfloop.png" width="900" alt="SelfLoop-RL Benchmark Results" />
 </p>
 
-### 1. Open-Source Models
+### Open-Source Models
 
 | Model | Base Backbone | Best For | Key Public Benchmark Gains | Download |
 | :--- | :--- | :--- | :--- | :--- |
-| **🔁 `SelfLoop-Ouro-1.4B`** | `ByteDance/Ouro-1.4B-Thinking` | Fast lightweight math reasoning | MATH-500 **86.4%** (`+4.4pp`, `-24%` tokens), GSM8K **91.9%** (`-34%`) | [`shibing624/SelfLoop-Ouro-1.4B`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B) |
-| **🏆 `SelfLoop-Ouro-2.6B`** | `ByteDance/Ouro-2.6B-Thinking` | Compact math + code reasoning | MATH-500 **89.2%** (`+4.0pp`, `-27%` tokens), Code OOD **80.3%** (`-31%`) | [`shibing624/SelfLoop-Ouro-2.6B`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B) |
-| **🧩 `SelfLoop-Qwen4-35B-A3B`** | `Qwen/Qwen4-35B-A3B` (100% frozen) | 35B MoE plug-in recurrence (`12.87M` active params) | 7-Bench Avg **78.64%** (`+1.45pp`), GPQA **75.76%**, AIME up to **80.00%** (`+5.83pp`) | [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) |
+| **🔁 `SelfLoop-Ouro-1.4B`** | `ByteDance/Ouro-1.4B-Thinking` | Fast lightweight math reasoning | MATH-500 **86.4%** (`+4.4pp`, `↓24%` tok) · GSM8K **91.9%** (`↓34%`) | [`Hugging Face`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B) |
+| **🏆 `SelfLoop-Ouro-2.6B`** | `ByteDance/Ouro-2.6B-Thinking` | Compact math + code reasoning | MATH-500 **89.2%** (`+4.0pp`, `↓27%` tok) · Code **80.3%** (`↓31%`) | [`Hugging Face`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B) |
+| **🧩 `SelfLoop-Qwen4-35B-A3B`** | `Qwen/Qwen4-35B-A3B` (100% frozen) | 35B MoE plug-in recurrence (`12.87M`) | 7-Bench Avg **78.64%** (`+1.45pp`) · GPQA **75.76%** · AIME **80.00%** (`+5.83pp`) | [`Hugging Face`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) |
 
-### 2. `Qwen4-35B-A3B` Official `PyTorch bf16` 7-Benchmark Results (3 Passes)
+### `Qwen4-35B-A3B` Frozen-Backbone 7-Benchmark Results (Official `PyTorch bf16`, `T = 3`)
 
-Three pure-channel adapter checkpoints are provided in [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B):
+> All results compare stock `Qwen4-35B-A3B` (`T=1`) against our `12.87M` pure-channel adapters under the exact same deterministic `PyTorch bf16` evaluator, token caps, and scorers.
 
-| Variant | Best For | AIME 24/25 `avg@4` | GPQA Diamond | MMLU-Pro | HumanEval+ | MBPP+ | MATH-500 | LiveCodeBench | **7-Bench Avg** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Stock `Qwen4-35B-A3B` (`T=1`) | Baseline | 74.17% | 71.21% | 79.29% | 89.02% | 76.72% | **97.00%** | **52.92%** | 77.19% |
-| **Pure-Channel SFT (Default)** | Best overall 7-bench balance | 77.92% | **75.76%** | 80.71% | 89.63% | **77.78%** | 96.60% | 52.05% | **78.64% (+1.45)** |
-| **+ Unbiased GRPO** | Shorter thinking & top 6-bench avg | 77.92% | **75.76%** (`-160 tok`) | **81.43%** | 89.63% | 77.25% | **97.00%** | 50.88% | 78.55% (+1.36) |
-| **+ Verified RFT** | Peak competition math & code | **80.00% (+5.83)** | 71.21% | 78.57% | **90.24%** | 76.72% | 96.40% | 52.05% | 77.88% (+0.69) |
+| Domain | Benchmark | Stock (`T=1`) | Pure-Channel SFT (Default) | + Unbiased GRPO | Base Think Tok | Ours Think Tok (Change) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Mathematics** | AIME 24/25 (`avg@4`) | 74.17% | **77.92%** (`+3.75pp`) | **77.92%** (`+3.75pp`) | 3,753 | **3,402** (`↓9.4%`) |
+| | MATH-500 | **97.00%** | 96.60% (`-0.40pp`) | **97.00%** (`0.00pp`) | 453 | 462 (`+2.0%`) |
+| **Science & General** | GPQA Diamond | 71.21% | **75.76%** (`+4.55pp`) | **75.76%** (`+4.55pp`) | 1,684 | **1,452** (`↓13.8%`) |
+| | MMLU-Pro | 79.29% | 80.71% (`+1.42pp`) | **81.43%** (`+2.14pp`) | 656 | 708 (`+7.9%`) |
+| **Coding** | HumanEval+ | 89.02% | **89.63%** (`+0.61pp`) | **89.63%** (`+0.61pp`) | 232 | **229** (`↓1.3%`) |
+| | MBPP+ | 76.72% | **77.78%** (`+1.06pp`) | 77.25% (`+0.53pp`) | 363 | **333** (`↓8.3%`) |
+| | LiveCodeBench v5+v6 | **52.92%** | 52.05% (`-0.87pp`) | 50.88% (`-2.04pp`) | 4,005 | **3,916** (`↓2.2%`) |
+| **Overall** | **7-Bench Macro Avg** | 77.19% | **78.64%** (`+1.45pp`) | **78.55%** (`+1.36pp`) | — | — |
 
-> For full ablations (zero-state causal control, `T=1..4` depth scaling, Standard vs. Unbiased GRPO, and `vLLM bf16` cross-engine checks), see [Benchmarks & Ablations](docs/guides/benchmarks.md).
+- **Competition Math & Code Peak (`+ Verified RFT`)**: pushes 8K **AIME 24/25 `avg@4` to `80.00%` (`+5.83pp`)** and **HumanEval+ to `90.24%` (`+1.22pp`)**, beating stock across all looped depths `T=2/3/4` (with GPQA returning to stock `71.21%` due to math/code specialization).
+
+<details>
+<summary><b>How to reproduce (evaluation protocol &amp; zero-state causal control)</b></summary>
+
+- **Evaluation protocol**: Official `PyTorch bf16` (`--gpus_per_replica 1`). AIME 24/25 (`n=60×4=240`) at `8192` tokens (`T=0.6, top_p=0.95`); GPQA Diamond (`198`), MMLU-Pro (`dev140`), HumanEval+ (`164`), MBPP+ (`378`), MATH-500 (`500`) greedy at `4096` tokens; LiveCodeBench v5+v6 (`342`) greedy at `8192` tokens.
+- **Zero-state causal control**: Zeroing cross-pass state at `T=3` matches stock `T=1` to five decimals on validation NLL (`0.19495` vs. `0.19495`), and matched-worker evaluation reproduces stock identically on AIME (`74.17%`, `3,753` tokens) and GPQA (`71.21%`).
+- Full ablations and `vLLM bf16` cross-engine checks live in [Benchmarks & Ablations](docs/guides/benchmarks.md).
+
+</details>
 
 ---
 
@@ -95,7 +107,7 @@ out = model.generate(**inputs, max_new_tokens=4096, do_sample=False)
 print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
 ```
 
-### 3. Run `SelfLoop-Qwen4-35B-A3B` Pure-Channel Adapter
+### 3. Run `SelfLoop-Qwen4-35B-A3B` Pure-Channel Plug-in
 
 `--ckpt` downloads directly from Hugging Face via `repo_id:filename` (runs on a single 96GB GPU per replica):
 

@@ -1,6 +1,6 @@
 <h1 align="center">SelfLoop-RL</h1>
 
-<p align="center"><b>让循环推理模型回答更准、思考更短</b><br />面向循环语言模型（<code>Ouro-1.4B</code>、<code>Ouro-2.6B</code> 与 <code>Qwen4-35B-A3B</code>）的开源后训练框架与权重库。</p>
+<p align="center"><b>让循环推理模型回答更准、思考更短</b><br />在 <code>Ouro-1.4B / 2.6B</code> 上提升 <b>+4.0~4.4 pp</b> 并减少 <b>24%–40%</b> 输出 token；在 <b>100% 冻结</b> 的 <code>Qwen4-35B-A3B</code> 上仅用 <b>12.87M</b> 纯循环插件实现 AIME 最高 <b>+5.83 pp</b>、GPQA <b>+4.55 pp</b> 与 7 项基准均分 <b>+1.45 pp</b>。</p>
 
 <h3 align="center">
   <a href="https://arxiv.org/abs/2612.28220">📄 论文 (arXiv)</a>
@@ -25,13 +25,12 @@
 
 ---
 
-## 这是什么？
+## 核心思路
 
-推理大模型常常把大量 token 浪费在反复复核和废话上。**SelfLoop-RL** 利用循环 Transformer 的内部多步迭代计算（Recurrent Depth），把冗长的显式 `<think>` 推理压缩得更短、更准：
+推理模型常常在得出正确答案后继续重复验算，浪费大量输出 token。**SelfLoop-RL** 利用循环 Transformer 的内部多步计算（Recurrent Depth），让模型**先在隐状态里想清楚，再用更短的思维链作答**：
 
-- **更准且更省算力**：在 `Ouro-1.4B / 2.6B` 上，MATH-500 准确率提升 **+4.0 ~ +4.4 个百分点**，同时输出 token 减少 **24% ~ 40%**，零样本代码能力同步提升。
-- **35B MoE 轻量插件（仅 `12.87M` 活跃参数）**：在 `Qwen4-35B-A3B` 上 **100% 冻结原模型骨干**，仅训练一个极小的纯循环通道适配器（LoRA 权重严格为零），无需任何外部教师蒸馏，即可将 8K **AIME 24/25 提升 +5.83 pp（74.17% → 80.00%）**、**GPQA Diamond 提升 +4.55 pp**、**7 项主流基准均分提升 +1.45 pp**，同时缩短难题思考长度。
-- **开箱即用**：三套模型均已开源在 Hugging Face，支持 `transformers`、`vLLM` 和单卡 96GB GPU 直接推理。
+- **轻量循环模型（`Ouro-1.4B / 2.6B`）**：通过非饱和长度奖励与跨深度自蒸馏，把冗余复核压缩 **24%–40%**，同时在数学与零样本代码上进一步提分。
+- **35B MoE 纯循环插件（`Qwen4-35B-A3B`）**：**100% 冻结原模型 35B 权重且 LoRA 严格锁零**，仅训练 `12.87M` 跨步循环通道（164 MB 插件，零外部教师蒸馏）。推理时可按需切换循环步数 `T=1..4`；关闭循环通道（`T=1` 或零状态）即**精确还原原版模型**。
 
 ---
 
@@ -41,26 +40,39 @@
   <img src="https://raw.githubusercontent.com/shibing624/selfloop-rl/main/docs/assets/benchmark_selfloop.png" width="900" alt="SelfLoop-RL Benchmark Results" />
 </p>
 
-### 1. 开源模型一览
+### 开源模型
 
-| 模型 | 基座模型 | 适用场景 | 核心效果（公开标准基准） | Hugging Face 下载 |
+| 模型 | 基座模型 | 适用场景 | 核心提升（公开标准基准） | 下载 |
 | :--- | :--- | :--- | :--- | :--- |
-| **🔁 `SelfLoop-Ouro-1.4B`** | `ByteDance/Ouro-1.4B-Thinking` | 轻量端侧 / 快速数学推理 | MATH-500 **86.4%**（`+4.4pp`，tokens `-24%`）、GSM8K **91.9%**（`-34%`） | [`shibing624/SelfLoop-Ouro-1.4B`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B) |
-| **🏆 `SelfLoop-Ouro-2.6B`** | `ByteDance/Ouro-2.6B-Thinking` | 小参数全能数学 + 代码推理 | MATH-500 **89.2%**（`+4.0pp`，tokens `-27%`）、Code OOD **80.3%**（`-31%`） | [`shibing624/SelfLoop-Ouro-2.6B`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B) |
-| **🧩 `SelfLoop-Qwen4-35B-A3B`** | `Qwen/Qwen4-35B-A3B`（骨干 100% 冻结） | 35B MoE 高精度推理插件（`12.87M` 活跃参数） | 7 项基准均分 **78.64%**（`+1.45pp`）、GPQA **75.76%**、AIME 最高 **80.00%**（`+5.83pp`） | [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) |
+| **🔁 `SelfLoop-Ouro-1.4B`** | `ByteDance/Ouro-1.4B-Thinking` | 轻量快速数学推理 | MATH-500 **86.4%** (`+4.4pp`, `↓24%` tok) · GSM8K **91.9%** (`↓34%`) | [`Hugging Face`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B) |
+| **🏆 `SelfLoop-Ouro-2.6B`** | `ByteDance/Ouro-2.6B-Thinking` | 小参数全能数学 + 代码 | MATH-500 **89.2%** (`+4.0pp`, `↓27%` tok) · Code **80.3%** (`↓31%`) | [`Hugging Face`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B) |
+| **🧩 `SelfLoop-Qwen4-35B-A3B`** | `Qwen/Qwen4-35B-A3B` (100% 冻结) | 35B MoE 轻量循环插件 (`12.87M`) | 7 项均分 **78.64%** (`+1.45pp`) · GPQA **75.76%** · AIME **80.00%** (`+5.83pp`) | [`Hugging Face`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B) |
 
-### 2. `Qwen4-35B-A3B` 官方 `PyTorch bf16` 7 项基准详情（3 步循环）
+### `Qwen4-35B-A3B` 冻结骨干 7 项基准对比（官方纯 `PyTorch bf16`，`T = 3`）
 
-我们提供三个按场景划分的纯循环适配器权重（均位于 [`shibing624/SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B)）：
+> 所有结果均在统一确定性 `PyTorch bf16` 引擎与相同输出上限下对比原版 `Qwen4-35B-A3B`（`T=1`），无任何量化或引擎混排。
 
-| 权重版本 | 推荐场景 | AIME 24/25 `avg@4` | GPQA Diamond | MMLU-Pro | HumanEval+ | MBPP+ | MATH-500 | LiveCodeBench | **7 项均分** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 原版 `Qwen4-35B-A3B` (`T=1`) | 基线对照 | 74.17% | 71.21% | 79.29% | 89.02% | 76.72% | **97.00%** | **52.92%** | 77.19% |
-| **Pure-Channel SFT（默认推荐）** | 全科均衡最高分 | 77.92% | **75.76%** | 80.71% | 89.63% | **77.78%** | 96.60% | 52.05% | **78.64% (+1.45)** |
-| **+ Unbiased GRPO** | 更短思考 & 综合高分 | 77.92% | **75.76%**（`-160 tok`） | **81.43%** | 89.63% | 77.25% | **97.00%** | 50.88% | 78.55% (+1.36) |
-| **+ Verified RFT** | 竞赛数学与代码峰值 | **80.00% (+5.83)** | 71.21% | 78.57% | **90.24%** | 76.72% | 96.40% | 52.05% | 77.88% (+0.69) |
+| 领域 | 基准测试 | 原版 (`T=1`) | Pure-Channel SFT（默认） | + Unbiased GRPO | 原版思考 Tok | 优化后思考 Tok（变化） |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **数学** | AIME 24/25 (`avg@4`) | 74.17% | **77.92%** (`+3.75pp`) | **77.92%** (`+3.75pp`) | 3,753 | **3,402** (`↓9.4%`) |
+| | MATH-500 | **97.00%** | 96.60% (`-0.40pp`) | **97.00%** (`0.00pp`) | 453 | 462 (`+2.0%`) |
+| **科学与通识** | GPQA Diamond | 71.21% | **75.76%** (`+4.55pp`) | **75.76%** (`+4.55pp`) | 1,684 | **1,452** (`↓13.8%`) |
+| | MMLU-Pro | 79.29% | 80.71% (`+1.42pp`) | **81.43%** (`+2.14pp`) | 656 | 708 (`+7.9%`) |
+| **编程** | HumanEval+ | 89.02% | **89.63%** (`+0.61pp`) | **89.63%** (`+0.61pp`) | 232 | **229** (`↓1.3%`) |
+| | MBPP+ | 76.72% | **77.78%** (`+1.06pp`) | 77.25% (`+0.53pp`) | 363 | **333** (`↓8.3%`) |
+| | LiveCodeBench v5+v6 | **52.92%** | 52.05% (`-0.87pp`) | 50.88% (`-2.04pp`) | 4,005 | **3,916** (`↓2.2%`) |
+| **综合** | **7 项宏平均** | 77.19% | **78.64%** (`+1.45pp`) | **78.55%** (`+1.36pp`) | — | — |
 
-> 完整消融实验（零状态因果对照、`T=1..4` 深度缩放、标准 GRPO vs 无偏 GRPO 对比及 vLLM 跨引擎结果）请查看 [评测结果与深度分析文档](docs/guides/benchmarks.md)。
+- **竞赛数学 / 代码峰值版（`+ Verified RFT`）**：将 8K **AIME 24/25 `avg@4` 进一步推高至 `80.00%`（`+5.83pp`）**、**HumanEval+ 至 `90.24%`（`+1.22pp`）**，并在 `T=2/3/4` 全部循环深度超越基线（注：偏数学/代码精调会使 GPQA 回到基线 `71.21%`）。
+
+<details>
+<summary><b>展开查看：评测口径与零状态因果对照</b></summary>
+
+- **评测口径（同引擎、同预算、同判分器）**：AIME 24/25 (`n=60×4=240`) 采用 `8192` token、`T=0.6, top_p=0.95`；GPQA Diamond (`198`)、MMLU-Pro (`dev140`)、HumanEval+ (`164`)、MBPP+ (`378`)、MATH-500 (`500`) 采用 `4096` 贪心解码；LiveCodeBench v5+v6 (`342`) 采用 `8192` 贪心解码。
+- **零状态因果对照**：将 `T=3` 适配器跨步状态显式置零后，验证集 NLL 与原版 `T=1` 精确一致（`0.19495` vs `0.19495`），同 worker 下 AIME (`74.17%`, `3,753` tok) 与 GPQA (`71.21%`) 均严格还原基线，确认全部增益来自循环状态通道。
+- 更多消融与 `vLLM bf16` 跨引擎结果见 [评测结果与消融分析](docs/guides/benchmarks.md)。
+
+</details>
 
 ---
 
@@ -95,9 +107,9 @@ out = model.generate(**inputs, max_new_tokens=4096, do_sample=False)
 print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
 ```
 
-### 3. 运行 `SelfLoop-Qwen4-35B-A3B` 纯循环适配器
+### 3. 运行 `SelfLoop-Qwen4-35B-A3B` 纯循环插件
 
-`--ckpt` 原生支持 `repo_id:filename` 自动从 Hugging Face 下载权重（单张 96GB GPU 即可运行）：
+`--ckpt` 原生支持 `repo_id:filename` 自动拉取 Hugging Face 权重（单张 96GB GPU 即可运行）：
 
 ```bash
 python scripts/eval_qwen4_loop.py \
@@ -115,15 +127,15 @@ python scripts/eval_qwen4_loop.py \
 
 ## 开发者进阶文档
 
-想要复现训练流程、查看算法细节或运行机理分析工具？高阶文档已整理在 `docs/` 中：
+训练复现、算法细节、全量消融与机理探针工具均整理在 `docs/` 中：
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [📦 开源模型库](docs/models.md) | 全部 Hugging Face 权重规格、SHA-256 校验、选型建议与历史归档说明（`v0.1.0-arxiv-v1`） |
+| [📦 开源模型库](docs/models.md) | 全部 Hugging Face 权重规格、SHA-256 校验、选型建议与 `v0.1.0-arxiv-v1` 历史归档 |
 | [⚡ 推理与批量评测指南](docs/getting-started/inference.md) | `transformers`、`vLLM` 批量评测及 `Qwen4-35B-A3B` 三套权重切换用法 |
-| [🧠 算法原理](docs/guides/method.md) | 非饱和长度塑形、跨深度自蒸馏（DCSD）、纯循环通道与无偏 GRPO（Dr.GRPO）原理 |
-| [📊 完整评测与消融分析](docs/guides/benchmarks.md) | 7 基准主表、零状态因果对照、`T=1..4` 深度缩放、RL 消融与 `vLLM` 对齐结果 |
-| [🛠️ 训练复现指南](docs/guides/training.md) | `Ouro-1.4B / 2.6B` 与 `Qwen4-35B-A3B`（SFT / Unbiased GRPO / Verified RFT）完整训练命令 |
+| [🧠 算法原理](docs/guides/method.md) | 非饱和长度塑形、跨深度自蒸馏（DCSD）、纯循环通道与无偏 GRPO（Dr.GRPO） |
+| [📊 完整评测与消融分析](docs/guides/benchmarks.md) | 7 基准主表、零状态因果对照、`T=1..4` 深度缩放、RL 消融与 `vLLM` 跨引擎结果 |
+| [🛠️ 训练复现指南](docs/guides/training.md) | `Ouro-1.4B / 2.6B` 与 `Qwen4-35B-A3B`（SFT / Unbiased GRPO / Verified RFT）训练命令 |
 | [🔬 机理探测与效率分析](docs/guides/mechanisms.md) | 隐状态收敛探针（`loop_probe`）与思维链语义拆解（`llm_taxonomy`） |
 
 - **在线文档站点**：**https://shibing624.github.io/selfloop-rl**
@@ -133,7 +145,7 @@ python scripts/eval_qwen4_loop.py \
 
 ## 🔥 最新动态
 
-- **[2026/12/24]** 发布 **`SelfLoop-Qwen4-35B-A3B` v2 纯循环通道系列权重**（`12.87M` 活跃参数，零外部蒸馏）：7 项基准均分达 **78.64%**（`+1.45pp`），8K AIME 最高达 **80.00%**（`+5.83pp`）；旧版 arXiv v1 权重已归档至 HF tag `v0.1.0-arxiv-v1`。
+- **[2026/12/24]** 发布 **`SelfLoop-Qwen4-35B-A3B` v2 纯循环通道系列权重**（`12.87M` 活跃参数，零外部蒸馏）：7 项基准均分 **78.64%**（`+1.45pp`），8K AIME 最高 **80.00%**（`+5.83pp`）；旧版 arXiv v1 权重已归档至 HF tag `v0.1.0-arxiv-v1`。
 - **[2026/12/18]** 论文上线 arXiv：[**arXiv:2612.28220**](https://arxiv.org/abs/2612.28220)。
 - **[2026/12/17]** 在 Hugging Face 开源三套模型权重：[`SelfLoop-Ouro-1.4B`](https://huggingface.co/shibing624/SelfLoop-Ouro-1.4B)、[`SelfLoop-Ouro-2.6B`](https://huggingface.co/shibing624/SelfLoop-Ouro-2.6B) 与 [`SelfLoop-Qwen4-35B-A3B`](https://huggingface.co/shibing624/SelfLoop-Qwen4-35B-A3B)。
 
